@@ -5,6 +5,26 @@ coordinates, and linear initialization. Numerical behavior is covered by the
 linked tests; none of these components is validated as a training improvement
 on large-scale tasks.
 
+## 200K experiment evidence
+
+The preserved historical 200K processing result was 156.3656 tokens/s
+(16.5237x the 9.4631 tokens/s baseline), but model retrieval was 0/3 and
+individual forwards were not MathMesh-governed. It is not a governed retrieval
+result. The requested fully governed 200K run has not started.
+
+A separate 200K stored-source RAG control returned 5/5 exact extractive answers
+and citations without running the model across the stream. A five-system
+production-runner recovery control processed 512 tokens, resumed after a
+settled checkpoint, and returned 3/3 exact extractive answers and citations.
+It used test-only overrides for correctness gates and model evaluation. A
+subsequent correctness control was interrupted before completion.
+The focused Zeta integration, recovery, RAG-client and storage suite passed
+63 tests on 2026-12-03.
+
+See the [experiment series results](./research/200k-blockwise-15x-20261203/SERIES_RESULTS.md)
+and [runner documentation](./research/context-100k-experiment-v2/README.md)
+for measurements, preservation details, and remaining launch guards.
+
 ## Components
 
 - **`NonCollapsingAttention`** computes `softmax(tau * cos(q, k)) @ v`, where

@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 const root = process.env.MATHMESH_SOURCE;
@@ -13,7 +14,7 @@ const { loadPolicy } = await load('governor/shared/harnessPolicy.ts');
 const { reserveTokens, reconcileTokens, refundTokens } = await load(
   'governor/shared/tokenLedger.ts',
 );
-const { appendAudit } = await load('governor/shared/auditChain.ts');
+const { appendAudit, verifyChain } = await load('governor/shared/auditChain.ts');
 
 try {
   const chunks = [];
@@ -29,10 +30,66 @@ try {
   await initializeDatabase();
   const svc = createAppClientFromRequest(new Request('http://127.0.0.1/')).asServiceRole;
   let result;
-  if (request.operation === 'reserve') {
+  if (request.operation === 'snapshot') {
+    if (!/^[0-9a-f]{32}$/.test(request.runId)) {
+      throw new Error('snapshot runId must be a lowercase experiment UUID');
+    }
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const allAudits = await client.query(
+        "SELECT id, data FROM app_records WHERE entity = 'AuditLog' ORDER BY (data->>'seq')::numeric DESC, id ASC",
+      );
+      const chainRows = allAudits.rows.map((row) => ({ ...row.data, id: row.id }));
+      const chain = await verifyChain(
+        { entities: { AuditLog: { list: async () => chainRows } } }, chainRows.length,
+      );
+      const rows = await client.query(
+        `SELECT entity, id, data FROM app_records
+         WHERE entity = ANY($1::text[]) AND data->>'agent_id' = $2
+           AND left(data->>'session_nonce', length($3)) = $3
+         ORDER BY created_at ASC, id ASC`,
+        [['AdmissionTicket', 'TokenSpend', 'AuditLog'], request.agentId, `${request.runId}:`],
+      );
+      await client.query('COMMIT');
+      result = {
+        chain,
+        records: rows.rows.map(({ entity, id, data }) => {
+          const common = {
+            entity, id, session: data.session_nonce, action: data.action,
+          };
+          if (entity === 'AdmissionTicket') {
+            return {
+              ...common, consumed: data.consumed, rejected: data.rejected,
+              ticket_sha256: typeof data.ticket === 'string'
+                ? createHash('sha256').update(data.ticket).digest('hex') : null,
+            };
+          }
+          if (entity === 'TokenSpend') {
+            return {
+              ...common, phase: data.phase, tokens_in: data.tokens_in,
+              tokens_out: data.tokens_out, tokens_total: data.tokens_total,
+              usage_source: data.usage_source,
+            };
+          }
+          return {
+            ...common, event_type: data.event_type, row_hash: data.row_hash,
+            seq: data.seq, server_enforced: data.server_enforced,
+          };
+        }),
+      };
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  } else if (request.operation === 'reserve') {
     if (
       typeof request.ticket !== 'string' || typeof request.prompt !== 'string' ||
-      !Number.isSafeInteger(request.expectedOutputChars) || request.expectedOutputChars < 1
+      !Number.isSafeInteger(request.expectedOutputChars) || request.expectedOutputChars < 1 ||
+      (request.minimumInputTokens !== undefined &&
+        (!Number.isSafeInteger(request.minimumInputTokens) || request.minimumInputTokens < 0))
     ) {
       throw new Error('ticket, prompt and positive expectedOutputChars are required');
     }
@@ -58,6 +115,7 @@ try {
     result = await reserveTokens(svc, policy, {
       agentId: request.agentId, action: request.action, sessionNonce: request.runId,
       promptText: request.prompt, expectedOutputChars: request.expectedOutputChars,
+      minimumInputTokens: request.minimumInputTokens,
       purpose: 'zeta_local_inference',
     });
     await appendAudit(svc, {
@@ -85,8 +143,19 @@ try {
       if (typeof request.prompt !== 'string' || typeof request.answer !== 'string') {
         throw new Error('prompt and answer are required');
       }
+      if (request.conservativeUsage !== undefined) {
+        const usage = request.conservativeUsage;
+        if (
+          !usage || !Number.isSafeInteger(usage.input) || !Number.isSafeInteger(usage.output) ||
+          usage.input < row.tokens_in || usage.output < 0 ||
+          usage.input + usage.output > row.tokens_total
+        ) {
+          throw new Error('conservative usage must respect the reserved input and total');
+        }
+      }
       result = await reconcileTokens(svc, request.reservationId, {
         promptText: request.prompt, responseText: request.answer,
+        conservativeUsage: request.conservativeUsage,
       });
     }
     await appendAudit(svc, {

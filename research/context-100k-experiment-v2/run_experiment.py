@@ -1,9 +1,12 @@
 """Run a pinned SmolLM2 position-extension experiment."""
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import importlib
 import json
+import math
 import os
 import platform
 import random
@@ -13,6 +16,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Generator
 from pathlib import Path
 from typing import Callable
 
@@ -43,10 +47,16 @@ MIN_EXPERIMENT_TOKENS = 65_539
 CHECKPOINT_INTERVAL = 2048
 CHUNK_SIZE = 64
 DEFAULT_BLOCK_SIZE = 175
+MAX_BLOCK_SIZE = 512
 GOVERNANCE_SEGMENT_LIMIT = 6_000
 ATOL, RTOL = 2e-4, 1e-4
 ROPE_ATOL = 5e-3
 BASELINE_PREFIX_LENGTH = 8064
+MAX_GENERATED_TOKENS = 12
+BASELINE_PREFILL_TOKENS_PER_SECOND = 9.4631
+MIN_200K_STORAGE_MIB = 384
+STORAGE_HEADROOM_MIB = 512
+STORAGE_STAGING_MIB = 32
 DEFAULT_CORPUS = Path.home() / ".cache/zeta-scaling-toolkit/tinyshakespeare.txt"
 
 
@@ -100,6 +110,12 @@ def governance_segment_records(target_tokens: int, processed_tokens: int) -> lis
             }
         )
     return segments
+
+
+def next_periodic_checkpoint(offset: int, interval: int) -> int:
+    if offset < 0 or interval <= 0:
+        raise ValueError("checkpoint offset must be nonnegative and interval must be positive")
+    return (offset // interval + 1) * interval
 
 
 def exact_value_match(answer: str, expected: object) -> bool:
@@ -215,6 +231,14 @@ def source_provenance() -> dict[str, object]:
     }
 
 
+def sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def safe_write_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
@@ -228,9 +252,48 @@ def safe_write_json(path: Path, value: object) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_path, path)
+        sync_directory(path.parent)
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def lock_output_directory(output_dir: Path) -> Generator[None, None, None]:
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+    descriptor = os.open(output_dir / ".runner.lock", flags, 0o600)
+    with os.fdopen(descriptor, "r+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("another runner holds the output directory lock") from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def establish_run_clock(
+    path: Path, context: dict[str, object], *, resume: bool, started_at: float,
+) -> float:
+    if resume:
+        if not path.is_file():
+            raise FileNotFoundError(f"governed run clock is missing: {path}")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or state.get("context") != context:
+            raise ValueError("governed run configuration differs from the original attempt")
+        started_at = state.get("started_at")
+    else:
+        if path.exists():
+            raise FileExistsError(f"governed run clock already exists: {path}")
+    if (
+        isinstance(started_at, bool) or not isinstance(started_at, (int, float))
+        or not math.isfinite(started_at) or started_at <= 0 or started_at > time.time()
+    ):
+        raise ValueError("governed run clock is invalid or in the future")
+    if not resume:
+        safe_write_json(path, {"context": context, "started_at": started_at})
+    return float(started_at)
 
 
 def build_native_event_sink(
@@ -241,6 +304,8 @@ def build_native_event_sink(
     stream_sha256: str,
     recall_source: Path,
     stability_source: Path,
+    governor=None,
+    system_consumers=None,
 ) -> Callable[[str, dict[str, object]], None]:
     sys.path.insert(0, str(recall_source.resolve()))
     sys.path.insert(0, str(stability_source.resolve()))
@@ -252,9 +317,26 @@ def build_native_event_sink(
     fact_ledger = fact_ledger_type(
         attempt / "recall" / "native_event_log.jsonl", experiment_id, action_id
     )
-    process_monitor = process_monitor_type(
+    if system_consumers is not None:
+        system_consumers.append(fact_ledger.ingest_system_event)
+    monitor_arguments = (
         attempt / "stability" / "native_event_log.jsonl", experiment_id, action_id
     )
+    if governor is not None:
+        process_monitor = process_monitor_type(
+            *monitor_arguments, consumer=fact_ledger.ingest_system_event
+        )
+    else:
+        process_monitor = process_monitor_type(*monitor_arguments)
+    if governor is not None:
+        def consume_governor_event(event: dict[str, object]) -> None:
+            fact_ledger.ingest_system_event(event)
+            if event.get("phase") in ("forward_completed", "forward_failed"):
+                process_monitor.sample(
+                    source_event_id=event["event_id"], mathmesh_block=event["block"]
+                )
+
+        governor.consumer = consume_governor_event
     for fact in facts:
         fact_ledger.preserve(
             identifier=str(fact["identifier"]),
@@ -273,6 +355,11 @@ def build_native_event_sink(
     process_monitor.sample()
 
     def deliver(kind: str, details: dict[str, object]) -> None:
+        if governor is not None and kind in ("model_forward", "model_block_forward"):
+            details = {
+                **details,
+                "mathmesh_block": governor.consume_completed_block(int(details["input_tokens"])),
+            }
         if kind == "model_block_forward":
             first = int(details["first_position"])
             segment_start = (first // GOVERNANCE_SEGMENT_LIMIT) * GOVERNANCE_SEGMENT_LIMIT
@@ -284,7 +371,10 @@ def build_native_event_sink(
                 "governance_request_limit_tokens": GOVERNANCE_SEGMENT_LIMIT,
             }
         event_log(kind, details)
-        if kind == "checkpoint_saved":
+        if kind in (
+            "model_forward", "model_block_forward", "checkpoint_saved",
+            "experiment_completed", "experiment_failed", "experiment_interrupted",
+        ):
             process_monitor.sample()
 
     return deliver
@@ -346,8 +436,8 @@ def find_source_offset(tokenizer, source: str, minimum: int, target_tokens: int)
     return low
 
 
-def generate_facts(tokenizer) -> list[dict[str, object]]:
-    rng = random.Random(SEED)
+def generate_facts(tokenizer, seed: int = SEED) -> list[dict[str, object]]:
+    rng = random.Random(seed)
     identifiers = set()
     values = set()
     facts = []
@@ -380,12 +470,14 @@ def generate_facts(tokenizer) -> list[dict[str, object]]:
     return facts
 
 
-def build_stream(tokenizer, corpus_path: Path) -> tuple[list[int], list[dict[str, object]], str]:
+def build_stream(
+    tokenizer, corpus_path: Path, seed: int = SEED
+) -> tuple[list[int], list[dict[str, object]], str]:
     if not corpus_path.is_file():
         raise FileNotFoundError(f"the local corpus is required: {corpus_path}")
     corpus_bytes = corpus_path.read_bytes()
     corpus = corpus_bytes.decode("utf-8")
-    facts = generate_facts(tokenizer)
+    facts = generate_facts(tokenizer, seed)
     marker = "ZETA_HEADER_MARKER"
     marker_rendered = render_chat(
         tokenizer, [{"role": "assistant", "content": marker}], add_generation_prompt=False
@@ -768,6 +860,7 @@ def save_checkpoint(
     stream_sha256: str,
     model_sha256: str,
     experiment_id: str | None = None,
+    exclusive: bool = False,
 ) -> None:
     tensors = {}
     for index, layer in enumerate(adapter.cache.layers):
@@ -799,7 +892,14 @@ def save_checkpoint(
                 **({"experiment_id": experiment_id} if experiment_id else {}),
             },
         )
-        os.replace(temp_path, path)
+        with temp_path.open("rb") as checkpoint:
+            os.fsync(checkpoint.fileno())
+        if exclusive:
+            os.link(temp_path, path)
+            temp_path.unlink()
+        else:
+            os.replace(temp_path, path)
+        sync_directory(path.parent)
         if adapter.event_sink is not None:
             adapter.emit_event(
                 "checkpoint_saved",
@@ -825,7 +925,14 @@ def restore_checkpoint(
     model_forward_calls: int,
     device: torch.device,
     experiment_id: str | None = None,
+    expected_sha256: str | None = None,
 ) -> int:
+    if expected_sha256 is not None and (
+        not isinstance(expected_sha256, str)
+        or len(expected_sha256) != 64
+        or digest(path) != expected_sha256.lower()
+    ):
+        raise ValueError("checkpoint SHA-256 does not match progress record")
     with safe_open(str(path), framework="pt", device=str(device)) as checkpoint:
         metadata = checkpoint.metadata()
     tensors = load_file(str(path), device=str(device))
@@ -883,6 +990,7 @@ def append_progress(path: Path, entry: dict[str, object]) -> None:
         stream.write(json.dumps(entry, sort_keys=True) + "\n")
         stream.flush()
         os.fsync(stream.fileno())
+    sync_directory(path.parent)
 
 
 def write_jsonl(path: Path, entries: list[dict[str, object]]) -> None:
@@ -916,6 +1024,351 @@ def load_progress(path: Path) -> list[dict[str, object]]:
     return entries
 
 
+def verify_governance_evidence(governor, output_dir: Path) -> dict[str, object]:
+    from governed_forward import ACTION
+    from governed_recovery import verify_governance_snapshot
+
+    snapshot = governor.budget({
+        "operation": "snapshot", "agentId": governor.agent, "action": ACTION,
+        "runId": governor.session,
+    })
+    path = output_dir / "mathmesh-audit-snapshot.json"
+    safe_write_json(path, snapshot)
+    counts = verify_governance_snapshot(
+        load_progress(governor.journal), snapshot,
+        experiment=governor.session, agent=governor.agent,
+    )
+    return {
+        "status": "verified", "counts": counts, "snapshot": str(path),
+        "snapshot_sha256": digest(path), "chain_checked": snapshot["chain"]["checked"],
+    }
+
+
+def verify_cross_system_evidence(
+    output_dir: Path, experiment_id: str, attempt_id: str, *, require_rag: bool,
+    require_forward_samples: bool = False,
+) -> dict[str, object]:
+    from governed_recovery import verify_event_coverage
+
+    attempt = output_dir / "attempts" / attempt_id
+    paths = [
+        attempt / "zeta" / "native_event_log.jsonl",
+        output_dir / "mathmesh-forward-events.jsonl",
+        attempt / "stability" / "native_event_log.jsonl",
+        attempt / "recall" / "native_event_log.jsonl",
+    ]
+    rag_path = output_dir / "rag-events.jsonl"
+    if require_rag and not rag_path.is_file():
+        raise FileNotFoundError(f"cross-system event evidence is missing: {rag_path}")
+    for path in paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"cross-system event evidence is missing: {path}")
+    zeta, all_mathmesh, stability, recall = (load_progress(path) for path in paths[:4])
+    mathmesh = [event for event in all_mathmesh if event.get("action_id") == attempt_id]
+    rag = [event for event in load_progress(rag_path) if event.get("action_id") == attempt_id]
+    counts = verify_event_coverage(
+        zeta, mathmesh, stability, rag, recall, experiment=experiment_id,
+        action=attempt_id, require_rag=require_rag,
+        require_forward_samples=require_forward_samples,
+    )
+    return {"status": "verified", "counts": counts}
+
+
+def summarize_governed_prefill(
+    zeta: list[dict[str, object]], mathmesh: list[dict[str, object]],
+    processed_tokens: int, prefill_seconds: float, *, allow_replays: bool = False,
+) -> dict[str, float]:
+    blocks: dict[str, int] = {}
+    intervals: list[tuple[int, int]] = []
+    for event in zeta:
+        if event.get("operation") != "model_block_forward":
+            continue
+        details = event.get("details")
+        if not isinstance(details, dict):
+            raise ValueError("Zeta block timing lacks details")
+        block, tokens = details.get("mathmesh_block"), details.get("input_tokens")
+        if not isinstance(block, str) or not block or block in blocks or type(tokens) is not int or tokens <= 0:
+            raise ValueError("Zeta block timing has invalid block identity or token count")
+        first, last = details.get("first_position"), details.get("last_position")
+        if (
+            type(first) is not int or type(last) is not int or first < 0
+            or last >= processed_tokens or last - first + 1 != tokens
+        ):
+            raise ValueError("Zeta block timing has invalid stream positions")
+        blocks[block] = tokens
+        intervals.append((first, last + 1))
+    physical_tokens = sum(blocks.values())
+    if not blocks or physical_tokens < processed_tokens or (
+        physical_tokens != processed_tokens and not allow_replays
+    ):
+        raise ValueError("Zeta timing blocks do not cover the processed stream")
+    covered = 0
+    for first, end in sorted(intervals):
+        if first > covered:
+            raise ValueError("Zeta timing blocks leave a gap in the processed stream")
+        covered = max(covered, end)
+    if covered != processed_tokens:
+        raise ValueError("Zeta timing blocks do not cover the processed stream")
+    completed: dict[str, float] = {}
+    waits: dict[tuple[object, object, object], int] = {}
+    wait_seconds = 0.0
+    for event in mathmesh:
+        block = event.get("block")
+        phase = event.get("phase")
+        stream_wait = (
+            event.get("workload") == "stream_prefill"
+            and phase in ("scheduled_wait", "scheduled_wait_completed", "scheduled_wait_interrupted")
+        )
+        if block not in blocks and not stream_wait:
+            continue
+        if phase == "forward_completed":
+            elapsed = event.get("inference_seconds")
+            if (
+                block in completed or event.get("input_tokens") != blocks[block]
+                or not isinstance(elapsed, (int, float))
+                or not math.isfinite(elapsed) or elapsed <= 0
+            ):
+                raise ValueError("MathMesh forward timing is missing or inconsistent")
+            completed[block] = float(elapsed)
+        elif phase in ("scheduled_wait", "scheduled_wait_completed", "scheduled_wait_interrupted"):
+            key = (block, event.get("session"), event.get("reason"))
+            if phase == "scheduled_wait":
+                waits[key] = waits.get(key, 0) + 1
+            else:
+                elapsed = event.get("elapsed_seconds")
+                if (
+                    waits.get(key, 0) <= 0 or not isinstance(elapsed, (int, float))
+                    or not math.isfinite(elapsed) or elapsed < 0
+                ):
+                    raise ValueError("MathMesh wait timing is missing or inconsistent")
+                waits[key] -= 1
+                wait_seconds += elapsed
+    if set(completed) != set(blocks) or any(waits.values()):
+        raise ValueError("MathMesh forward or wait timing is incomplete")
+    model_seconds = sum(completed.values())
+    active_seconds = prefill_seconds - wait_seconds
+    if (
+        not math.isfinite(prefill_seconds) or active_seconds <= 0
+        or model_seconds > active_seconds + 1e-6
+    ):
+        raise ValueError("governed prefill duration is invalid")
+    return {
+        "model_forward_seconds": model_seconds,
+        "model_forward_tokens_per_second": processed_tokens / model_seconds,
+        "scheduler_wait_seconds": wait_seconds,
+        "prefill_excluding_scheduler_wait_seconds": active_seconds,
+        "prefill_excluding_scheduler_wait_tokens_per_second": processed_tokens / active_seconds,
+        "stream_tokens_processed_including_replays": physical_tokens,
+    }
+
+
+def verify_checkpoint_history(
+    entries: list[dict[str, object]], output_dir: Path, experiment_id: str, stream_sha256: str
+) -> None:
+    if not entries:
+        raise ValueError("governed recovery requires a durable checkpoint")
+    output_dir = output_dir.resolve()
+    logs = [
+        load_progress(path)
+        for path in (output_dir / "attempts").glob("*/zeta/native_event_log.jsonl")
+    ]
+    previous_position = previous_calls = 0
+    for entry in entries:
+        position = entry.get("processed_tokens")
+        calls = entry.get("model_forward_calls")
+        relative = entry.get("checkpoint")
+        recorded_hash = entry.get("checkpoint_sha256")
+        if (
+            entry.get("experiment_id") != experiment_id
+            or entry.get("stream_sha256") != stream_sha256
+            or not isinstance(position, int) or position <= previous_position
+            or not isinstance(calls, int) or not previous_calls < calls <= position
+            or entry.get("first_position") != 0 or entry.get("last_position") != position - 1
+            or not isinstance(relative, str) or Path(relative).is_absolute()
+            or not isinstance(recorded_hash, str) or len(recorded_hash) != 64
+        ):
+            raise ValueError("governed checkpoint progress record is invalid")
+        path = (output_dir / relative).resolve()
+        if not path.is_relative_to(output_dir) or digest(path) != recorded_hash:
+            raise ValueError("governed checkpoint path or SHA-256 is invalid")
+        matches = []
+        for log in logs:
+            for index, event in enumerate(log):
+                details = event.get("details")
+                if (
+                    event.get("operation") == "checkpoint_saved"
+                    and event.get("experiment_id") == experiment_id
+                    and isinstance(details, dict)
+                    and details.get("sha256") == recorded_hash
+                    and details.get("next_position") == position
+                    and details.get("model_forward_calls") == calls
+                    and details.get("path") == str(path)
+                ):
+                    blocks = [
+                        previous for previous in log[:index]
+                        if previous.get("operation") == "model_block_forward"
+                    ]
+                    if blocks:
+                        last_details = blocks[-1].get("details")
+                        if (
+                            isinstance(last_details, dict)
+                            and last_details.get("last_position") == position - 1
+                            and last_details.get("model_forward_calls") == calls
+                        ):
+                            matches.append(event)
+        if len(matches) != 1:
+            raise ValueError("checkpoint lacks a unique matching Zeta block and save event")
+        previous_position, previous_calls = position, calls
+    valid_checkpoints = {
+        (entry["processed_tokens"], entry["checkpoint_sha256"], entry["model_forward_calls"])
+        for entry in entries
+    }
+    blocks_seen = set()
+    for log in logs:
+        position = calls = 0
+        recovered = False
+        for event in log:
+            operation = event.get("operation")
+            details = event.get("details")
+            if operation == "checkpoint_recovered":
+                if recovered or position or not isinstance(details, dict):
+                    raise ValueError("checkpoint recovery event is out of order")
+                key = (
+                    details.get("next_position"), details.get("sha256"),
+                    details.get("model_forward_calls"),
+                )
+                if key not in valid_checkpoints:
+                    raise ValueError("checkpoint recovery event does not match progress history")
+                position, calls = int(key[0]), int(key[2])
+                recovered = True
+            elif operation == "model_block_forward":
+                if not isinstance(details, dict):
+                    raise ValueError("Zeta block event lacks details")
+                count, block = details.get("input_tokens"), details.get("mathmesh_block")
+                if (
+                    not isinstance(count, int) or count <= 0
+                    or not isinstance(block, str) or not block or block in blocks_seen
+                    or details.get("first_position") != position
+                    or details.get("last_position") != position + count - 1
+                    or details.get("model_forward_calls") != calls + 1
+                ):
+                    raise ValueError("Zeta block history is not contiguous or uniquely governed")
+                blocks_seen.add(block)
+                position += count
+                calls += 1
+
+
+def verify_attempt_evidence(
+    output_dir: Path, experiment_id: str, action_id: str,
+    journal: list[dict[str, object]], *, require_rag: bool,
+) -> dict[str, object]:
+    attempts_root = output_dir / "attempts"
+    events = [
+        event for event in journal if event.get("action_id") == action_id
+        and event.get("phase") == "forward_completed"
+        and event.get("workload") == "stream_prefill"
+    ]
+    zeta = load_progress(attempts_root / action_id / "zeta" / "native_event_log.jsonl")
+    zeta_blocks = {
+        event.get("details", {}).get("mathmesh_block")
+        for event in zeta if event.get("operation") == "model_block_forward"
+    }
+    completed_blocks = {event.get("block") for event in events}
+    if (
+        None in zeta_blocks or len(events) != len(completed_blocks)
+        or zeta_blocks != completed_blocks
+    ):
+        raise ValueError("stream forwards lack complete Zeta and MathMesh evidence")
+    return verify_cross_system_evidence(
+        output_dir, experiment_id, action_id, require_rag=require_rag,
+        require_forward_samples=True,
+    )
+
+
+def verify_all_attempt_evidence(
+    governor, output_dir: Path, experiment_id: str, attempt_id: str, *, require_rag: bool
+) -> dict[str, object]:
+    root = output_dir / "attempts"
+    children = list(root.iterdir())
+    if any(path.is_symlink() for path in children):
+        raise ValueError("attempt directories must not be symbolic links")
+    attempts = {path.name for path in children if path.is_dir()}
+    journal = load_progress(governor.journal)
+    if attempt_id not in attempts or {event.get("action_id") for event in journal} != attempts:
+        raise ValueError("governed journal and attempt directories differ")
+    rag_attempts = {
+        event.get("action_id") for event in load_progress(output_dir / "rag-events.jsonl")
+    }
+    if not rag_attempts <= attempts:
+        raise ValueError("RAG evidence references an unknown attempt")
+    results = {
+        action: verify_attempt_evidence(
+            output_dir, experiment_id, action, journal,
+            require_rag=require_rag and action == attempt_id,
+        )
+        for action in sorted(attempts)
+    }
+    return {"status": "verified", "counts": results[attempt_id]["counts"], "attempts": results}
+
+
+def verify_governed_recovery(
+    governor, output_dir: Path, experiment_id: str, attempt_id: str,
+    entries: list[dict[str, object]], stream_sha256: str,
+) -> dict[str, object]:
+    from governed_recovery import verify_evidence_prefixes
+
+    verify_checkpoint_history(entries, output_dir, experiment_id, stream_sha256)
+    for entry in entries:
+        parts = Path(str(entry["checkpoint"])).parts
+        if len(parts) != 4 or parts[0] != "attempts" or parts[2] != "checkpoints":
+            raise ValueError("governed checkpoint is not stored under its attempt")
+        checkpoint_attempt = parts[1]
+        required = {
+            "mathmesh-forward-events.jsonl", "rag-events.jsonl",
+            f"attempts/{checkpoint_attempt}/zeta/native_event_log.jsonl",
+            f"attempts/{checkpoint_attempt}/recall/native_event_log.jsonl",
+            f"attempts/{checkpoint_attempt}/stability/native_event_log.jsonl",
+        }
+        if (output_dir / "run-clock.json").exists():
+            required.update(("run-clock.json", "prefill-clock.json"))
+            clock = json.loads((output_dir / "run-clock.json").read_text(encoding="utf-8"))
+            if isinstance(clock, dict) and isinstance(clock.get("context"), dict):
+                if clock["context"].get("rag_db"):
+                    required.add(f"attempts/{checkpoint_attempt}/rag-preflight.sqlite3")
+                if clock["context"].get("reserve_storage_mib"):
+                    required.add(".storage-reservation.json")
+        prefixes = entry.get("evidence_prefixes")
+        if not isinstance(prefixes, dict) or not required <= prefixes.keys():
+            raise ValueError("checkpoint is missing required cross-system evidence hashes")
+        verify_evidence_prefixes(output_dir, prefixes)
+    attempts_root = output_dir / "attempts"
+    attempts = {
+        path.name for path in attempts_root.iterdir()
+        if path.is_dir() and not path.is_symlink()
+    }
+    if attempt_id not in attempts or any(path.is_symlink() for path in attempts_root.iterdir()):
+        raise ValueError("governed recovery has missing or unsafe attempt directories")
+    previous = attempts - {attempt_id}
+    journal = load_progress(governor.journal)
+    journal_attempts = {event.get("action_id") for event in journal}
+    if not previous or journal_attempts != previous:
+        raise ValueError("governed journal and previous attempt directories differ")
+    rag_attempts = {
+        event.get("action_id") for event in load_progress(output_dir / "rag-events.jsonl")
+    }
+    if not rag_attempts <= attempts:
+        raise ValueError("RAG evidence references an unknown attempt")
+    governance = verify_governance_evidence(
+        governor, attempts_root / attempt_id / "mathmesh-recovery"
+    )
+    coverage = {}
+    for previous_attempt in sorted(previous):
+        coverage[previous_attempt] = verify_attempt_evidence(
+            output_dir, experiment_id, previous_attempt, journal, require_rag=False
+        )
+    return {"status": "verified", "governance": governance, "attempts": coverage}
+
+
 def has_completed_results(path: Path) -> bool:
     if not path.exists():
         return False
@@ -926,7 +1379,18 @@ def has_completed_results(path: Path) -> bool:
         "failed",
     ):
         raise ValueError("existing resource results have an invalid status")
-    return results["status"] == "completed"
+    if results["status"] != "completed":
+        return False
+    index_required = results.get("evidence_index_required", False)
+    if not isinstance(index_required, bool):
+        raise ValueError("existing resource results have an invalid evidence requirement")
+    if index_required:
+        from governed_recovery import verify_evidence_index
+
+        if not (path.parent / "SHA256SUMS").is_file():
+            return False
+        verify_evidence_index(path.parent)
+    return True
 
 
 def clone_adapter(source: ExperimentalPositionAdapter) -> ExperimentalPositionAdapter:
@@ -983,7 +1447,7 @@ def greedy_answer(model, cache, tokenizer, suffix: list[int], start: int, device
     generated = []
     decode_start = time.perf_counter()
     decode_cpu_start = time.process_time()
-    for _ in range(12):
+    for _ in range(MAX_GENERATED_TOKENS):
         token = int(logits.argmax(dim=-1).item())
         generated.append(token)
         if token == tokenizer.eos_token_id:
@@ -1036,9 +1500,14 @@ def run_retention_queries(
     facts: list[dict[str, object]],
     stream_length: int,
     device: torch.device,
+    *,
+    query_seed: int | None = None,
 ) -> list[dict[str, object]]:
     results = []
-    for fact in facts:
+    ordered_facts = list(facts)
+    if query_seed is not None:
+        random.Random(query_seed).shuffle(ordered_facts)
+    for fact in ordered_facts:
         question = (
             f"What is the exact value assigned to fact identifier {fact['identifier']}? "
             "Reply with only the value."
@@ -1129,8 +1598,28 @@ def run_native_baseline(
     stream_ids: list[int],
     facts: list[dict[str, object]],
     device: torch.device,
+    *,
+    governed: bool = False,
 ) -> list[dict[str, object]]:
     prefix_length = min(BASELINE_PREFIX_LENGTH, len(stream_ids))
+    if governed:
+        from governed_forward import OUTPUT_RESERVATION_TOKENS
+
+        suffix_lengths = []
+        for fact in facts:
+            question = (
+                f"What is the exact value assigned to fact identifier {fact['identifier']}? "
+                "Reply with only the value."
+            )
+            suffix, _ = question_suffix(tokenizer, question)
+            suffix_lengths.append(len(suffix))
+        prefix_limit = (
+            GOVERNANCE_SEGMENT_LIMIT - OUTPUT_RESERVATION_TOKENS
+            - max(suffix_lengths, default=0) - MAX_GENERATED_TOKENS
+        )
+        if prefix_limit <= 0:
+            raise ValueError("native baseline query cannot fit the governed request limit")
+        prefix_length = min(prefix_length, prefix_limit)
     cache = DynamicCache(config=model.config)
     offset = 0
     while offset < prefix_length:
@@ -1207,6 +1696,9 @@ def run_native_baseline(
             }
         )
         del branch_cache
+    if governed:
+        for result in results:
+            result["governed_context_limited"] = True
     return results
 
 
@@ -1288,16 +1780,45 @@ def write_final_report(
     position_metrics = retrieval_metrics.get("position_accuracy", {})
     exact_accuracy = exact_metrics.get("accuracy")
     long_range_accuracy = long_range_metrics.get("accuracy")
+    rag_summary = resources.get("rag_retrieval")
     position_rows = [
         f"| {band} | {counts['exact_matches']}/{counts['attempted']} | "
         f"{counts['accuracy'] if counts['accuracy'] is not None else 'not run'} |"
         for band, counts in position_metrics.items()
     ]
+    performance = resources.get("governed_performance")
+    performance_lines = []
+    if isinstance(performance, dict) and "end_to_end_tokens_per_second" in performance:
+        performance_lines = [
+            "## Governed performance",
+            "",
+            f"- Zeta prefill excluding scheduler waits: "
+            f"{performance['prefill_excluding_scheduler_wait_tokens_per_second']} tokens/second "
+            f"({performance['prefill_excluding_wait_baseline_multiple']}x the historical "
+            "prefill baseline; measurement scopes differ); "
+            f"15x target: {'met' if performance['prefill_15x_target_met'] else 'not met'}.",
+            f"- Model-forward-only throughput: {performance['model_forward_tokens_per_second']} "
+            f"tokens/second ({performance['model_forward_baseline_multiple']}x the historical "
+            "prefill baseline; measurement scopes differ).",
+            f"- Fully governed end-to-end throughput: {performance['end_to_end_tokens_per_second']} "
+            f"tokens/second ({performance['end_to_end_baseline_multiple']}x the historical "
+            "9.4631 tokens/second prefill baseline).",
+            f"- Scheduler wait: {performance['scheduler_wait_seconds']} seconds; "
+            f"15x governed target: {'met' if performance['governed_15x_target_met'] else 'not met'}.",
+            "- End-to-end timing includes runner initialization, loading, admission, settlement, "
+            "waits, retrieval and verification; external service startup and report-file writing "
+            "are excluded.",
+            "",
+        ]
     lines = [
         "# Final report",
         "",
         f"**Status: {status}.**",
         "",
+        *(
+            ["Final evidence is complete only if the `SHA256SUMS` index verifies.", ""]
+            if resources.get("evidence_index_required") else []
+        ),
         f"Processed {processed_tokens:,} of {target_tokens:,} contiguous tokenizer-produced tokens.",
         f"The {target_tokens:,}-token processing result is separate from useful-context retention.",
         "",
@@ -1317,6 +1838,14 @@ def write_final_report(
         "|---|---:|---:|",
         *position_rows,
         "",
+        "## Deterministic RAG",
+        "",
+        "The following results are source extraction, not model-generated answers:",
+        "",
+        "```json",
+        json.dumps(rag_summary, indent=2),
+        "```",
+        "",
         "## Fact retrieval",
         "",
         "| Fact start position | Distance from stream end | Exact match | Entire fact span retained after query |",
@@ -1328,7 +1857,7 @@ def write_final_report(
         "",
         "## Native baseline",
         "",
-        f"The native model's configured context length is 8,192 tokens. The matched native prefix run used "
+        f"The native model's configured context length is 8,192 tokens. The native prefix run used "
         f"{resources.get('native_prefix_tokens', 'not recorded')} tokens, with query prompts kept within that configured "
         f"limit where possible. It is not a matched {target_tokens:,}-token baseline.",
         f"Completed native fact queries: {len(native_completed)} of {len(native)}.",
@@ -1349,6 +1878,7 @@ def write_final_report(
         f"- Peak GPU memory: {resources.get('peak_gpu_memory_mib', 'not applicable')} MiB",
         f"- Final bounded KV cache: {resources.get('final_cache_bytes', 'not recorded')} bytes",
         "",
+        *performance_lines,
         "## Scientific conclusion",
         "",
         f"No compute or latency savings are claimed: there is no matched native {target_tokens:,} full-history baseline. "
@@ -1361,19 +1891,102 @@ def write_final_report(
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def main() -> None:
+def write_system_reports(output_dir: Path, resources: dict[str, object]) -> None:
+    attempts = output_dir / "attempts"
+    specifications = {
+        "zeta": (
+            "Long-context model processing and checkpointing",
+            [output_dir / "stream.safetensors", output_dir / "progress.jsonl",
+             output_dir / "resource-results.json", output_dir / "ground-truth.json",
+             *attempts.glob("*/zeta/native_event_log.jsonl"),
+             *attempts.glob("*/checkpoints/*.safetensors")],
+            {"processed_tokens": resources["processed_tokens"],
+             "performance": resources["governed_performance"]},
+        ),
+        "recall": (
+            "Event recording and provenance",
+            list(attempts.glob("*/recall/native_event_log.jsonl")),
+            {"cross_system_verification": resources["cross_system_verification"]},
+        ),
+        "mathmesh": (
+            "Admission, authorization, scheduling, token accounting and settlement",
+            [output_dir / "mathmesh-forward-events.jsonl",
+             *attempts.glob("*/mathmesh-final/mathmesh-audit-snapshot.json"),
+             *attempts.glob("*/mathmesh-recovery/mathmesh-audit-snapshot.json"),
+             *attempts.glob("*/checkpoint-audits/*/mathmesh-audit-snapshot.json")],
+            {"governance_verification": resources["governance_verification"]},
+        ),
+        "system-stability": (
+            "Event-based resource monitoring",
+            list(attempts.glob("*/stability/native_event_log.jsonl")),
+            {"peak_rss_mib": resources["peak_rss_mib"],
+             "cross_system_verification": resources["cross_system_verification"]},
+        ),
+        "deterministic-rag": (
+            "Full-stream source extraction and citation verification",
+            [output_dir / "rag-events.jsonl", output_dir / "rag-retrieval-results.json",
+             output_dir / "rag-snapshot.sqlite3", *attempts.glob("*/rag-preflight.sqlite3")],
+            {"retrieval": resources["rag_retrieval"]},
+        ),
+    }
+    report_dir = output_dir / "reports"
+    report_dir.mkdir(mode=0o700, exist_ok=True)
+    for name, (role, paths, measurements) in specifications.items():
+        if not paths or any(not path.is_file() or path.is_symlink() for path in paths):
+            raise ValueError(f"{name} report is missing required evidence")
+        lines = [
+            f"# {name} report", "", f"Role: {role}.", "",
+            f"Experiment status: {resources['status']}.", "",
+            "## Recorded measurements", "", "```json",
+            json.dumps(measurements, indent=2), "```", "", "## Evidence SHA-256", "",
+        ]
+        for path in sorted(paths):
+            relative = path.relative_to(output_dir).as_posix()
+            lines.append(f"- `{digest(path)}`  [{relative}](../{relative})")
+        report = report_dir / f"{name}.md"
+        with report.open("x", encoding="utf-8") as stream:
+            stream.write("\n".join(lines) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    sync_directory(report_dir)
+
+
+def enforce_launch_guards(target_tokens: int, *, resume: bool, governed: bool) -> None:
+    if resume and governed:
+        raise ValueError("governed checkpoint recovery is not yet verified; refusing resume")
+    if target_tokens >= 200_000:
+        raise RuntimeError(
+            "200K execution is blocked until full-stream RAG and five-system evaluation "
+            "are integrated and verified"
+        )
+
+
+def _main(exit_stack: contextlib.ExitStack) -> None:
+    started = time.perf_counter()
+    started_at = time.time()
+    cpu_started = time.process_time()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
     parser.add_argument("--target-tokens", type=int, default=100_000)
     parser.add_argument("--block-size", type=int, default=DEFAULT_BLOCK_SIZE)
+    parser.add_argument("--checkpoint-interval", type=int, default=CHECKPOINT_INTERVAL)
     parser.add_argument("--fact-positions", type=int, nargs="+", default=None)
+    parser.add_argument("--seed", type=int, default=SEED)
+    parser.add_argument("--prepared-series", type=Path)
+    parser.add_argument("--prepared-run", type=int)
     parser.add_argument("--max-seconds", type=float, default=43_200)
     parser.add_argument("--min-available-mib", type=float, default=1024)
     parser.add_argument("--experiment-id")
     parser.add_argument("--recall-source", type=Path)
     parser.add_argument("--stability-source", type=Path)
+    parser.add_argument("--mathmesh-source", type=Path)
+    parser.add_argument("--mathmesh-url")
+    parser.add_argument("--mathmesh-agent-id")
+    parser.add_argument("--rag-url")
+    parser.add_argument("--rag-db", type=Path)
+    parser.add_argument("--reserve-storage-mib", type=int)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--preflight-only", action="store_true")
     args = parser.parse_args()
@@ -1386,25 +1999,74 @@ def main() -> None:
         raise ValueError("--experiment-id must use lowercase, 32-character UUID hex form")
     if bool(args.recall_source) != bool(args.stability_source):
         raise ValueError("--recall-source and --stability-source must be provided together")
+    if (args.prepared_series is None) != (args.prepared_run is None):
+        raise ValueError("--prepared-series and --prepared-run must be provided together")
+    if args.prepared_series is not None and (
+        args.target_tokens != 200_000 or not 1 <= args.prepared_run <= 5
+    ):
+        raise ValueError("prepared series require a 200K target and a run number from 1 to 5")
     attempt_id = uuid.uuid4().hex
     configure_experiment(args.target_tokens, args.fact_positions)
     if (
         args.max_seconds <= 0
         or args.min_available_mib < 1024
-        or not 1 <= args.block_size <= DEFAULT_BLOCK_SIZE
+        or not 1 <= args.block_size <= MAX_BLOCK_SIZE
+        or args.checkpoint_interval <= 0
     ):
-        raise ValueError("invalid runtime or memory budget")
+        raise ValueError("invalid runtime, memory budget, or checkpoint interval")
+    mathmesh_options = (args.mathmesh_source, args.mathmesh_url, args.mathmesh_agent_id)
+    if any(mathmesh_options) and not all(mathmesh_options):
+        raise ValueError("all MathMesh source, URL, and agent ID options are required together")
+    if args.target_tokens >= 200_000 and not all(mathmesh_options):
+        raise ValueError("200K execution requires per-forward MathMesh governance")
+    if args.target_tokens >= 200_000 and not (args.recall_source and args.stability_source):
+        raise ValueError("200K execution requires Recall and System-Stability")
+    if args.rag_url and not (all(mathmesh_options) and args.recall_source and args.stability_source):
+        raise ValueError("RAG integration requires MathMesh, Recall, and System-Stability")
+    if args.rag_db and not args.rag_url:
+        raise ValueError("--rag-db requires --rag-url")
+    if args.target_tokens >= 200_000 and not (args.rag_url and args.rag_db):
+        raise ValueError("200K execution requires RAG and its isolated evidence database")
+    reserve_storage_mib = (
+        args.reserve_storage_mib if args.reserve_storage_mib is not None
+        else MIN_200K_STORAGE_MIB if args.target_tokens >= 200_000 else 0
+    )
+    if reserve_storage_mib < 0 or (
+        args.target_tokens >= 200_000 and reserve_storage_mib < MIN_200K_STORAGE_MIB
+    ):
+        raise ValueError("invalid or insufficient durable storage reservation")
+    enforce_launch_guards(
+        args.target_tokens, resume=args.resume, governed=all(mathmesh_options)
+    )
     provenance = source_provenance()
     snapshot = args.snapshot.resolve()
     output_dir = args.output_dir.resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if args.rag_db and args.rag_db.resolve().is_relative_to(output_dir):
+        raise ValueError("the active RAG database must be outside the evidence directory")
+    if args.rag_db and not args.rag_db.is_file():
+        raise FileNotFoundError("the active RAG database does not exist")
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.target_tokens >= 200_000 and output_dir.stat().st_mode & 0o077:
+        raise ValueError("200K evidence directory must be private")
+    if args.rag_db and args.rag_db.stat().st_dev != output_dir.stat().st_dev:
+        raise ValueError("RAG database and evidence must use the reserved filesystem")
+    exit_stack.enter_context(lock_output_directory(output_dir))
     progress_path = output_dir / "progress.jsonl"
     resource_path = output_dir / "resource-results.json"
     retention_path = output_dir / "retention-results.jsonl"
     native_path = output_dir / "native-baseline.jsonl"
     correctness_path = output_dir / "CORRECTNESS_RESULTS.json"
     stream_path = output_dir / "stream.safetensors"
-    generated_paths = (progress_path, resource_path, retention_path, native_path, stream_path)
+    ground_truth_path = output_dir / "ground-truth.json"
+    generated_paths = (
+        progress_path, resource_path, retention_path, native_path, stream_path,
+        output_dir / "mathmesh-forward-events.jsonl", ground_truth_path,
+        output_dir / "mathmesh-audit-snapshot.json",
+        output_dir / "rag-events.jsonl", output_dir / "rag-retrieval-results.json",
+        output_dir / "run-clock.json", output_dir / "prefill-clock.json",
+        output_dir / "rag-snapshot.sqlite3", output_dir / "SHA256SUMS", output_dir / "reports",
+        output_dir / ".storage-reservation", output_dir / ".storage-reservation.json",
+    )
     if not args.resume and any(path.exists() for path in generated_paths):
         raise FileExistsError(
             "experiment outputs already exist; use --resume or a new output directory"
@@ -1418,6 +2080,49 @@ def main() -> None:
     if args.resume and has_completed_results(resource_path):
         print(f"experiment already has final results: {resource_path}", flush=True)
         return
+    storage = None
+    if reserve_storage_mib:
+        from storage_reservation import StorageReservation
+
+        storage = exit_stack.enter_context(StorageReservation(
+            output_dir / ".storage-reservation", run_id=experiment_id, resume=args.resume,
+            capacity=reserve_storage_mib * 1024 * 1024,
+            headroom=STORAGE_HEADROOM_MIB * 1024 * 1024,
+            staging=STORAGE_STAGING_MIB * 1024 * 1024,
+        ))
+    run_started_at = None
+    if all(mathmesh_options):
+        source_dir = Path(__file__).resolve().parent
+        code_files = (
+            "run_experiment.py", "compat_adapter.py", "governed_forward.py",
+            "governed_recovery.py", "full_stream_rag.py", "mathmesh_budget_bridge.mjs",
+            "storage_reservation.py",
+        )
+        run_started_at = establish_run_clock(
+            output_dir / "run-clock.json",
+            {
+                "experiment_id": experiment_id,
+                "target_tokens": args.target_tokens,
+                "block_size": args.block_size,
+                "checkpoint_interval": args.checkpoint_interval,
+                "max_seconds": args.max_seconds,
+                "min_available_mib": args.min_available_mib,
+                "fact_positions": list(FACT_POSITIONS),
+                "seed": args.seed,
+                "prepared_series": str(args.prepared_series.resolve()) if args.prepared_series else None,
+                "prepared_run": args.prepared_run,
+                "snapshot": str(snapshot),
+                "corpus": str(args.corpus.resolve()),
+                "mathmesh_agent_id": args.mathmesh_agent_id,
+                "mathmesh_source": str(args.mathmesh_source.resolve()),
+                "recall_source": str(args.recall_source.resolve()) if args.recall_source else None,
+                "stability_source": str(args.stability_source.resolve()) if args.stability_source else None,
+                "rag_db": str(args.rag_db.resolve()) if args.rag_db else None,
+                "reserve_storage_mib": reserve_storage_mib,
+                "code_sha256": {name: digest(source_dir / name) for name in code_files},
+            },
+            resume=args.resume, started_at=started_at,
+        )
     for entry in load_progress(progress_path):
         prior_experiment_id = entry.get("experiment_id")
         if prior_experiment_id not in (None, experiment_id):
@@ -1433,8 +2138,6 @@ def main() -> None:
     if available_memory_mib() < args.min_available_mib + 2560:
         raise RuntimeError("insufficient available memory to load the model safely")
 
-    started = time.perf_counter()
-    cpu_started = time.process_time()
     torch.set_num_threads(2)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     environment = record_environment(device, args.corpus)
@@ -1473,17 +2176,112 @@ def main() -> None:
         .eval()
     )
     model_load_seconds = time.perf_counter() - model_load_start
+    governor = None
+    if all(mathmesh_options):
+        from urllib.parse import urlsplit
+
+        from coordinated_preflight import is_loopback, local_url, post
+        from governed_forward import ACTION, GovernedForward, RefreshingAdmission
+        from live_coordinated_run import admit, budget
+
+        for name in (
+            "MATHMESH_EMAIL", "MATHMESH_PASSWORD", "MATHMESH_AGENT_KEY",
+            "DATABASE_URL", "HARNESS_SIGNING_SECRET",
+        ):
+            if not os.environ.get(name):
+                raise RuntimeError(f"required environment variable {name} is missing")
+        base = local_url(args.mathmesh_url)
+        database = urlsplit(os.environ["DATABASE_URL"])
+        if (
+            database.scheme not in ("postgres", "postgresql")
+            or not database.hostname or not is_loopback(database.hostname)
+        ):
+            raise ValueError("DATABASE_URL must point to a local PostgreSQL service")
+        def log_authentication(session: str) -> None:
+            if governor is None:
+                raise RuntimeError("MathMesh governor is not initialized")
+            block = session.removeprefix(f"{experiment_id}:").split(":", 1)[0]
+            governor.log(block, "authentication_refreshed", session=session)
+
+        admission = RefreshingAdmission(
+            login=lambda: post(
+                base, "/api/auth/login",
+                {"email": os.environ["MATHMESH_EMAIL"], "password": os.environ["MATHMESH_PASSWORD"]},
+            )["access_token"],
+            admit=lambda token, session: admit(base, token, args.mathmesh_agent_id,
+                                                os.environ["MATHMESH_AGENT_KEY"], session, ACTION),
+            on_refresh=log_authentication,
+        )
+        governor = GovernedForward(
+            agent=args.mathmesh_agent_id,
+            session=experiment_id,
+            action_id=attempt_id,
+            journal=output_dir / "mathmesh-forward-events.jsonl",
+            admit=admission,
+            budget=lambda payload: budget(args.mathmesh_source, payload),
+        )
+        original_forward = model.forward
+        model.forward = lambda *a, **kw: governor.forward(original_forward, tokenizer, *a, **kw)
     if model.config.model_type != "llama" or int(model.config.max_position_embeddings) != 8192:
         raise RuntimeError("the loaded checkpoint does not match the recorded native Llama context")
     model_sha256 = digest(snapshot / "model.safetensors")
     tokenizer_sha256 = digest(snapshot / "tokenizer.json")
-    stream_ids, facts, corpus_sha256 = build_stream(tokenizer, args.corpus)
+    stream_ids, facts, corpus_sha256 = build_stream(tokenizer, args.corpus, args.seed)
     stream_sha256 = token_digest(stream_ids)
     if len(stream_ids) != STAGES[-1]:
         raise AssertionError(f"constructed stream does not contain exactly {STAGES[-1]:,} tokens")
+    if args.prepared_series is not None:
+        from prepare_independent_datasets import PreparedRun, verify_prepared_run
+
+        verify_prepared_run(
+            args.prepared_series, args.prepared_run,
+            PreparedRun(args.seed, list(FACT_POSITIONS), stream_ids, facts, corpus_sha256),
+        )
+    if not args.resume:
+        safe_write_json(
+            ground_truth_path,
+            {"experiment_id": experiment_id, "seed": args.seed, "stream_sha256": stream_sha256,
+             "facts": facts},
+        )
+
+    event_sink: Callable[[str, dict[str, object]], None] | None = None
+    system_consumers = []
+    if governor is not None and args.recall_source and args.stability_source:
+        event_sink = build_native_event_sink(
+            output_dir,
+            experiment_id,
+            attempt_id,
+            facts,
+            stream_sha256,
+            args.recall_source,
+            args.stability_source,
+            governor=governor,
+            system_consumers=system_consumers,
+        )
+    rag = None
+    if args.rag_url:
+        from full_stream_rag import FullStreamRag
+
+        if not os.environ.get("RAG_OPERATOR_KEY"):
+            raise RuntimeError("required environment variable RAG_OPERATOR_KEY is missing")
+        rag = FullStreamRag(
+            args.rag_url, os.environ["RAG_OPERATOR_KEY"], args.mathmesh_agent_id,
+            experiment_id, attempt_id, output_dir / "rag-events.jsonl",
+            consumer=system_consumers[0],
+        )
+        rag.index(tokenizer, stream_ids)
+        if args.rag_db is not None:
+            from governed_recovery import snapshot_rag_database
+
+            snapshot_rag_database(
+                args.rag_db, output_dir / "attempts" / attempt_id / "rag-preflight.sqlite3",
+                stream_id=experiment_id, token_count=len(stream_ids),
+                token_sha256=rag.token_hash, manifest_sha256=rag.manifest_hash,
+            )
 
     progress_entries = load_progress(progress_path)
     prior_prefill_seconds = 0.0
+    last_checkpoint_elapsed = 0.0
     if args.resume:
         correctness = json.loads(correctness_path.read_text(encoding="utf-8"))
         if correctness.get("status") not in ("preflight_passed", "all_gates_passed"):
@@ -1549,8 +2347,7 @@ def main() -> None:
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
-    event_sink: Callable[[str, dict[str, object]], None] | None = None
-    if args.recall_source and args.stability_source:
+    if event_sink is None and args.recall_source and args.stability_source:
         event_sink = build_native_event_sink(
             output_dir,
             experiment_id,
@@ -1578,12 +2375,22 @@ def main() -> None:
             "requested_tokens": STAGES[-1],
             "stream_sha256": stream_sha256,
             "block_size_tokens": args.block_size,
+            "checkpoint_interval_tokens": args.checkpoint_interval,
             "governance_request_limit_tokens": GOVERNANCE_SEGMENT_LIMIT,
         },
     )
+    if storage is not None:
+        adapter.emit_event("storage_reservation_acquired", storage.maintain())
     offset = 0
+    resume_offset = 0
+    resume_forward_calls = 0
+    recovery_verification = None
     previous_checkpoint_time = time.perf_counter()
     if args.resume and progress_entries:
+        if governor is not None:
+            recovery_verification = verify_governed_recovery(
+                governor, output_dir, experiment_id, attempt_id, progress_entries, stream_sha256
+            )
         last_entry = progress_entries[-1]
         offset = int(last_entry["processed_tokens"])
         path = Path(str(last_entry["checkpoint"]))
@@ -1594,6 +2401,9 @@ def main() -> None:
             path = output_dir / path
         if not path.is_file():
             raise FileNotFoundError(f"checkpoint is missing: {path}")
+        expected_checkpoint_sha256 = last_entry.get("checkpoint_sha256")
+        if expected_checkpoint_sha256 is not None and not isinstance(expected_checkpoint_sha256, str):
+            raise ValueError("invalid checkpoint SHA-256 in progress record")
         restored = restore_checkpoint(
             adapter,
             path,
@@ -1602,9 +2412,12 @@ def main() -> None:
             model_forward_calls=model_forward_calls,
             device=device,
             experiment_id=experiment_id,
+            expected_sha256=expected_checkpoint_sha256,
         )
         if restored != offset:
             raise ValueError("checkpoint position differs from progress.jsonl")
+        resume_offset = restored
+        resume_forward_calls = model_forward_calls
         adapter.emit_event(
             "checkpoint_recovered",
             {
@@ -1615,13 +2428,25 @@ def main() -> None:
             },
         )
         prior_prefill_seconds = float(last_entry.get("elapsed_seconds", 0.0))
+        last_checkpoint_elapsed = prior_prefill_seconds
+    if governor is not None:
+        prefill_started_at = establish_run_clock(
+            output_dir / "prefill-clock.json",
+            {"experiment_id": experiment_id, "phase": "stream_prefill"},
+            resume=args.resume, started_at=time.time(),
+        )
+        prior_prefill_seconds = time.time() - prefill_started_at
+        if prior_prefill_seconds < last_checkpoint_elapsed:
+            raise RuntimeError("prefill wall clock is behind the latest checkpoint")
     prefill_started = time.perf_counter() - prior_prefill_seconds
     status = "running"
     reason = None
     stage_targets = [stage for stage in STAGES if stage > offset]
     next_stage_index = 0
-    next_periodic = ((offset // CHECKPOINT_INTERVAL) + 1) * CHECKPOINT_INTERVAL
+    next_periodic = next_periodic_checkpoint(offset, args.checkpoint_interval)
     error = None
+    if governor is not None:
+        governor.workload = "stream_prefill"
     try:
         while offset < STAGES[-1]:
             if time.perf_counter() - prefill_started >= args.max_seconds:
@@ -1631,6 +2456,16 @@ def main() -> None:
             if available < args.min_available_mib:
                 status, reason = "incomplete", "available-memory budget reached"
                 break
+            if storage is not None:
+                from storage_reservation import StoragePressureError
+
+                try:
+                    storage_state = storage.maintain()
+                except StoragePressureError as exc:
+                    adapter.emit_event("storage_reservation_exhausted", exc.details)
+                    raise
+                if storage_state["released_bytes"]:
+                    adapter.emit_event("storage_reservation_adjusted", storage_state)
             while (
                 next_stage_index < len(stage_targets) and stage_targets[next_stage_index] <= offset
             ):
@@ -1655,13 +2490,15 @@ def main() -> None:
             requested_stage = offset in STAGES
             periodic_checkpoint = offset == next_periodic
             if requested_stage or periodic_checkpoint:
-                path = checkpoint_path(output_dir, offset)
+                checkpoint_root = output_dir / "attempts" / attempt_id if governor else output_dir
+                path = checkpoint_path(checkpoint_root, offset)
                 save_checkpoint(
                     adapter,
                     path,
                     stream_sha256=stream_sha256,
                     model_sha256=model_sha256,
                     experiment_id=experiment_id,
+                    exclusive=governor is not None,
                 )
                 entry = checkpoint_entry(
                     offset,
@@ -1674,6 +2511,31 @@ def main() -> None:
                     experiment_id=experiment_id,
                 )
                 entry["checkpoint_sha256"] = digest(path)
+                if governor is not None and event_sink is not None and rag is not None:
+                    from governed_recovery import record_evidence_prefixes
+
+                    verify_checkpoint_history(
+                        [*progress_entries, entry], output_dir, experiment_id, stream_sha256
+                    )
+                    checkpoint_governance = verify_governance_evidence(
+                        governor, output_dir / "attempts" / attempt_id
+                        / "checkpoint-audits" / f"position-{offset:06d}"
+                    )
+                    entry["governance_verification"] = checkpoint_governance
+                    entry["cross_system_verification"] = verify_all_attempt_evidence(
+                        governor, output_dir, experiment_id, attempt_id, require_rag=False
+                    )
+                    attempt_root = output_dir / "attempts" / attempt_id
+                    entry["evidence_prefixes"] = record_evidence_prefixes(output_dir, [
+                        governor.journal, output_dir / "rag-events.jsonl",
+                        output_dir / "run-clock.json", output_dir / "prefill-clock.json",
+                        *([attempt_root / "rag-preflight.sqlite3"] if args.rag_db else []),
+                        *([output_dir / ".storage-reservation.json"] if storage else []),
+                        attempt_root / "zeta" / "native_event_log.jsonl",
+                        attempt_root / "recall" / "native_event_log.jsonl",
+                        attempt_root / "stability" / "native_event_log.jsonl",
+                        Path(str(checkpoint_governance["snapshot"])),
+                    ])
                 append_progress(progress_path, entry)
                 progress_entries.append(entry)
                 previous_checkpoint_time = time.perf_counter()
@@ -1696,26 +2558,61 @@ def main() -> None:
                 if requested_stage:
                     next_stage_index += 1
                 if periodic_checkpoint:
-                    next_periodic += CHECKPOINT_INTERVAL
+                    next_periodic += args.checkpoint_interval
     except Exception as exc:
         status = "failed"
         reason = f"{type(exc).__name__}: {exc}"
         error = exc
+    if governor is not None:
+        governor.workload = "evaluation"
     prefill_seconds = time.perf_counter() - prefill_started
     if status == "running":
         status = "completed"
     retention = []
     native = []
+    rag_results = []
     if status == "completed":
         if args.resume and retention_path.exists() and native_path.exists():
             retention = [json.loads(line) for line in retention_path.read_text().splitlines()]
             native = [json.loads(line) for line in native_path.read_text().splitlines()]
             query_seconds = 0.0
             native_seconds = 0.0
+            if rag is not None:
+                from full_stream_rag import summarize
+
+                query_started = time.perf_counter()
+                try:
+                    rag_results = rag.evaluate(facts, args.seed)
+                    safe_write_json(
+                        output_dir / "rag-retrieval-results.json",
+                        {"method": "deterministic_source_extraction",
+                         "summary": summarize(rag_results), "results": rag_results},
+                    )
+                except Exception as exc:
+                    status = "failed"
+                    reason = f"RAG evaluation failed: {type(exc).__name__}: {exc}"
+                    error = exc
+                    adapter.emit_event(
+                        "retention_query_failed",
+                        {"error_type": type(exc).__name__, "message": str(exc)},
+                    )
+                query_seconds = time.perf_counter() - query_started
         else:
             query_started = time.perf_counter()
             try:
-                retention = run_retention_queries(model, tokenizer, adapter, facts, offset, device)
+                if rag is not None:
+                    from full_stream_rag import summarize
+
+                    rag_results = rag.evaluate(facts, args.seed)
+                    safe_write_json(
+                        output_dir / "rag-retrieval-results.json",
+                        {"method": "deterministic_source_extraction",
+                         "summary": summarize(rag_results), "results": rag_results},
+                    )
+                retention = run_retention_queries(
+                    model, tokenizer, adapter, facts, offset, device,
+                    query_seed=args.seed if args.target_tokens >= 200_000 else None,
+                )
                 for result in retention:
                     adapter.emit_event(
                         "retention_query_completed",
@@ -1747,7 +2644,10 @@ def main() -> None:
             if status == "completed":
                 native_started = time.perf_counter()
                 try:
-                    native = run_native_baseline(model, tokenizer, stream_ids, facts, device)
+                    native = run_native_baseline(
+                        model, tokenizer, stream_ids, facts, device,
+                        governed=governor is not None,
+                    )
                 except Exception as exc:
                     status = "failed"
                     reason = f"native baseline evaluation failed: {type(exc).__name__}: {exc}"
@@ -1763,10 +2663,73 @@ def main() -> None:
         evaluation = {
             "query_seconds": query_seconds,
             "native_baseline_seconds": native_seconds,
-            "native_prefix_tokens": min(BASELINE_PREFIX_LENGTH, offset),
+            "native_prefix_tokens": native[0]["native_prefix_tokens"] if native else None,
         }
     else:
         evaluation = {"query_seconds": None, "native_baseline_seconds": None}
+    storage_released = None
+    if storage is not None and status == "completed":
+        try:
+            storage.maintain()
+            storage_released = storage.release()
+            adapter.emit_event("storage_reservation_released", {"released_bytes": storage_released})
+        except Exception as exc:
+            status = "failed"
+            reason = f"storage reservation release failed: {type(exc).__name__}: {exc}"
+            error = exc
+            adapter.emit_event("storage_reservation_failed", {"error_type": type(exc).__name__})
+    governance_verification = None
+    if governor is not None:
+        try:
+            governance_verification = verify_governance_evidence(
+                governor, output_dir / "attempts" / attempt_id / "mathmesh-final"
+            )
+        except Exception as exc:
+            governance_verification = {
+                "status": "failed", "error_type": type(exc).__name__, "message": str(exc),
+            }
+            if status != "failed":
+                status = "failed"
+                reason = f"governance verification failed: {type(exc).__name__}: {exc}"
+                error = exc
+    cross_system_verification = None
+    if governor is not None and event_sink is not None:
+        try:
+            cross_system_verification = verify_all_attempt_evidence(
+                governor, output_dir, experiment_id, attempt_id,
+                require_rag=rag is not None and status == "completed",
+            )
+            coverage_counts = cross_system_verification.get("counts")
+            if status == "completed" and (
+                not isinstance(coverage_counts, dict)
+                or coverage_counts.get("zeta_model_blocks")
+                != adapter.model_forward_calls - resume_forward_calls
+            ):
+                raise ValueError("Zeta stream block count does not match cross-system evidence")
+        except Exception as exc:
+            cross_system_verification = {
+                "status": "failed", "error_type": type(exc).__name__, "message": str(exc),
+            }
+            if status != "failed":
+                status = "failed"
+                reason = f"cross-system verification failed: {type(exc).__name__}: {exc}"
+                error = exc
+    governed_performance = None
+    if status == "completed" and governor is not None:
+        try:
+            governed_performance = summarize_governed_prefill(
+                [
+                    event
+                    for path in (output_dir / "attempts").glob("*/zeta/native_event_log.jsonl")
+                    for event in load_progress(path)
+                ],
+                load_progress(governor.journal), offset, prefill_seconds,
+                allow_replays=args.resume,
+            )
+        except Exception as exc:
+            status = "failed"
+            reason = f"governed timing verification failed: {type(exc).__name__}: {exc}"
+            error = exc
     retrieval_metrics = summarize_retrieval(
         facts,
         retention,
@@ -1794,18 +2757,84 @@ def main() -> None:
             "reason": reason,
         },
     )
-    total_elapsed = time.perf_counter() - started
+    if cross_system_verification is not None and cross_system_verification["status"] == "verified":
+        try:
+            cross_system_verification = verify_all_attempt_evidence(
+                governor, output_dir, experiment_id, attempt_id,
+                require_rag=rag is not None and status == "completed",
+            )
+        except Exception as exc:
+            cross_system_verification = {
+                "status": "failed", "error_type": type(exc).__name__, "message": str(exc),
+            }
+            if status != "failed":
+                status = "failed"
+                reason = f"final event verification failed: {type(exc).__name__}: {exc}"
+                error = exc
+                try:
+                    adapter.emit_event(
+                        "experiment_failed", {"error_type": type(exc).__name__, "message": str(exc)}
+                    )
+                except Exception as report_error:
+                    cross_system_verification["report_error"] = (
+                        f"{type(report_error).__name__}: {report_error}"
+                    )
+    total_elapsed = (
+        time.time() - run_started_at if run_started_at is not None and args.resume
+        else time.perf_counter() - started
+    )
+    if run_started_at is not None and total_elapsed < prefill_seconds:
+        raise RuntimeError("run clock moved backwards")
+    if governed_performance is not None and status == "completed":
+        end_to_end = offset / total_elapsed
+        governed_performance.update({
+            "end_to_end_seconds": total_elapsed,
+            "end_to_end_tokens_per_second": end_to_end,
+            "end_to_end_baseline_multiple": end_to_end / BASELINE_PREFILL_TOKENS_PER_SECOND,
+            "governed_15x_target_met": end_to_end >= 141.95,
+            "prefill_15x_target_met": (
+                governed_performance["prefill_excluding_scheduler_wait_tokens_per_second"] >= 141.95
+            ),
+            "model_forward_baseline_multiple": (
+                governed_performance["model_forward_tokens_per_second"]
+                / BASELINE_PREFILL_TOKENS_PER_SECOND
+            ),
+            "prefill_excluding_wait_baseline_multiple": (
+                governed_performance["prefill_excluding_scheduler_wait_tokens_per_second"]
+                / BASELINE_PREFILL_TOKENS_PER_SECOND
+            ),
+        })
     segment_records = governance_segment_records(STAGES[-1], offset)
+    rag_metrics = None
+    if rag is not None:
+        from full_stream_rag import summarize as summarize_rag
+
+        rag_metrics = summarize_rag(rag_results)
     resource_results = {
         "experiment_id": experiment_id,
         "attempt_id": attempt_id,
         "status": status,
+        "evidence_index_required": args.rag_db is not None,
+        "governance_verification": governance_verification,
+        "recovery_verification": recovery_verification,
+        "cross_system_verification": cross_system_verification,
         "reason": reason,
         "processed_tokens": offset,
         "requested_tokens": STAGES[-1],
         "checkpoint_milestones": [stage for stage in STAGES if stage % 50_000 == 0],
-        "resume_offset_tokens": offset if args.resume else 0,
+        "checkpoint_interval_tokens": args.checkpoint_interval,
+        "storage_reservation": {
+            "capacity_mib": reserve_storage_mib,
+            "headroom_mib": STORAGE_HEADROOM_MIB,
+            "staging_mib": STORAGE_STAGING_MIB,
+            "released_bytes_at_completion": storage_released,
+        } if storage is not None else None,
+        "resume_offset_tokens": resume_offset,
         "prior_prefill_seconds": prior_prefill_seconds,
+        "timing_scope": (
+            "elapsed wall time, including earlier attempts and downtime"
+            if args.resume else "elapsed monotonic time for this attempt"
+        ),
         "final_position": offset - 1 if offset else None,
         "stream_model_forward_calls": adapter.model_forward_calls,
         "optimization": {
@@ -1824,12 +2853,13 @@ def main() -> None:
         "experimental_position_limit": MAX_POSITIONS,
         "position_extension_probe": preflight["actual_model_target_position_probe"],
         "native_adapter_limit_check": preflight["native_adapter_limit_check"],
-        "seed": SEED,
+        "seed": args.seed,
         "fact_positions": [int(fact["target_position"]) for fact in facts],
         "source_provenance": provenance,
         "model_load_seconds": model_load_seconds,
         "prefill_seconds": prefill_seconds,
         "tokens_per_second": offset / prefill_seconds if prefill_seconds else None,
+        "governed_performance": governed_performance,
         "evaluation": evaluation,
         "total_elapsed_seconds": total_elapsed,
         "total_cpu_seconds": time.process_time() - cpu_started,
@@ -1849,6 +2879,7 @@ def main() -> None:
         "retention_exact_matches": retrieval_metrics["exact_match"]["exact_matches"],
         "retention_fact_count": len(retention),
         "retrieval_metrics": retrieval_metrics,
+        "rag_retrieval": rag_metrics,
         "native_completed_queries": sum(item.get("status") == "completed" for item in native),
     }
     safe_write_json(resource_path, resource_results)
@@ -1873,11 +2904,43 @@ def main() -> None:
             "native_prefix_tokens": evaluation.get("native_prefix_tokens"),
         },
     )
+    if status == "completed" and args.rag_db is not None:
+        from governed_recovery import snapshot_rag_database, write_evidence_index
+
+        if rag is None:
+            raise RuntimeError("RAG client is missing during evidence finalization")
+        try:
+            snapshot_rag_database(
+                args.rag_db, output_dir / "rag-snapshot.sqlite3", stream_id=experiment_id,
+                token_count=offset, token_sha256=rag.token_hash, manifest_sha256=rag.manifest_hash,
+            )
+            write_system_reports(output_dir, resource_results)
+            write_evidence_index(output_dir)
+        except Exception as exc:
+            reason = f"evidence preservation failed: {type(exc).__name__}: {exc}"
+            resource_results.update({
+                "status": "failed", "reason": reason,
+                "cross_system_verification": {"status": "failed", "message": reason},
+            })
+            adapter.emit_event(
+                "experiment_failed", {"error_type": type(exc).__name__, "message": reason}
+            )
+            safe_write_json(resource_path, resource_results)
+            write_final_report(
+                output_dir / "FINAL_REPORT.md", "PARTIAL", offset, facts, retention, native,
+                {**resource_results, "native_prefix_tokens": evaluation.get("native_prefix_tokens")},
+            )
+            raise RuntimeError(reason) from exc
     print(f"experiment status: {final_status}; output: {output_dir}", flush=True)
     if error is not None:
         raise RuntimeError(f"experiment failed: {reason}") from error
     if status == "incomplete":
         raise RuntimeError(f"experiment is resumable but incomplete: {reason}")
+
+
+def main() -> None:
+    with contextlib.ExitStack() as exit_stack:
+        _main(exit_stack)
 
 
 if __name__ == "__main__":
