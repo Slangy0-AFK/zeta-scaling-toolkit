@@ -37,6 +37,30 @@ The position-65,537 gate is passed only by the contiguous run from position
 zero. An empty-history synthetic offset test is reported separately and is not
 a substitute for this gate.
 
+The separate 200,000-token optimization run uses causal blockwise prefill with
+a default block size of 175 tokens, the System-Stability advisory's recommended
+task size for this host. Blocks are capped at 175 tokens and use explicit
+causal sink/window masks; checkpoint metadata records the block size and actual
+model-forward-call count. This configuration is not part of earlier baseline
+results, and no throughput improvement is claimed until it is measured against
+the pinned model and matching stream.
+
+For the comparable 200K run, the exact baseline fact positions are 128,
+100,000, and 199,000; the generated stream must match the preserved baseline
+SHA-256. Processing is sequential, and blocks stop at 6,000-token segment
+boundaries so each segment can be independently tracked under MathMesh's
+unchanged 6,000-token request ceiling. The local model-forward loop does not
+send the full stream to MathMesh; the full-context reservation is expected to
+be denied, while separately governed retrieval requests remain subject to
+admission, reservation, and settlement.
+
+Pass `--experiment-id` to the runner and coordination scripts to correlate
+their evidence. Passing both `--recall-source` and `--stability-source` enables
+native event delivery from each Zeta block and checkpoint to Recall and
+System-Stability. Connectivity probes are synthetic and must remain distinct
+from the live, short-context retrieval controls. A PASS from either probe
+does not establish 200K retrieval quality or full-run throughput.
+
 ## Correctness gates
 
 Preflight checks compare the native and adapted paths, sequential cache

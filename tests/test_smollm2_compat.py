@@ -14,7 +14,12 @@ from transformers import LlamaConfig, LlamaForCausalLM  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "research/context-100k-experiment-v2"))
-from compat_adapter import ExperimentalPositionAdapter, ZetaLlamaAdapter  # noqa: E402
+from compat_adapter import (  # noqa: E402
+    BlockwiseExperimentalPositionAdapter,
+    ExperimentalPositionAdapter,
+    ZetaLlamaAdapter,
+)
+from run_experiment import restore_checkpoint, save_checkpoint  # noqa: E402
 
 
 @pytest.fixture
@@ -48,6 +53,7 @@ def test_native_adapter_parity_and_8192_style_default_guard(model):
 
     torch.testing.assert_close(actual, native, rtol=1e-5, atol=1e-6)
     assert adapter.cache.get_seq_length() == tokens.shape[1]
+    assert adapter.model_forward_calls == tokens.shape[1]
     with pytest.raises(ValueError, match="configured position limit"):
         ZetaLlamaAdapter(model).forward(torch.ones((1, 33), dtype=torch.long))
 
@@ -110,3 +116,97 @@ def test_only_native_unscaled_rope_can_be_extended(model):
     model.config.rope_parameters = {"rope_type": "linear", "rope_theta": 10_000.0, "factor": 2.0}
     with pytest.raises(ValueError, match="unmodified native default RoPE"):
         ExperimentalPositionAdapter(model, max_positions=100_001)
+
+
+def test_checkpoint_restores_cumulative_model_forward_calls(model, tmp_path):
+    adapter = ExperimentalPositionAdapter(model, max_positions=100)
+    adapter.forward(torch.tensor([[3, 4, 5, 6]]))
+    checkpoint = tmp_path / "checkpoint.safetensors"
+    save_checkpoint(adapter, checkpoint, stream_sha256="stream", model_sha256="model")
+
+    restored = ExperimentalPositionAdapter(model, max_positions=100)
+    position = restore_checkpoint(
+        restored,
+        checkpoint,
+        stream_sha256="stream",
+        model_sha256="model",
+        model_forward_calls=4,
+        device=torch.device("cpu"),
+    )
+
+    assert position == 4
+    assert restored.model_forward_calls == 4
+
+
+def test_native_events_follow_forwards_evictions_and_checkpoint(model, tmp_path):
+    events = []
+    adapter = ExperimentalPositionAdapter(
+        model,
+        max_positions=100,
+        window=2,
+        event_sink=lambda kind, data: events.append((kind, data)),
+    )
+    adapter.forward(torch.tensor([[3, 4, 5]]))
+    save_checkpoint(
+        adapter, tmp_path / "checkpoint.safetensors", stream_sha256="s", model_sha256="m"
+    )
+
+    assert [kind for kind, _ in events] == [
+        "model_forward",
+        "model_forward",
+        "model_forward",
+        "checkpoint_saved",
+    ]
+    assert events[2][1]["position"] == 2
+    assert events[2][1]["inserted_positions"] == [2]
+    assert events[2][1]["evicted_positions"] == [0]
+    assert events[3][1]["next_position"] == 3
+
+
+def test_blockwise_adapter_matches_sequential_cache_and_restores_calls(model, tmp_path):
+    tokens = torch.tensor([[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]])
+    sequential = ExperimentalPositionAdapter(model, max_positions=100, window=4, sink_tokens=2)
+    expected = sequential.forward(tokens)
+
+    blockwise = BlockwiseExperimentalPositionAdapter(
+        model, max_positions=100, block_size=5, window=4, sink_tokens=2
+    )
+    actual = torch.cat(
+        [blockwise.forward(tokens[:, start : start + 5]) for start in range(0, tokens.shape[1], 5)],
+        dim=1,
+    )
+
+    torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+    assert blockwise.model_forward_calls == 4
+    assert blockwise.cache.get_seq_length() == tokens.shape[1]
+    assert blockwise.cache.layers[0].storage.positions.tolist() == [0, 1, 14, 15, 16, 17]
+
+    checkpoint = tmp_path / "block-checkpoint.safetensors"
+    save_checkpoint(blockwise, checkpoint, stream_sha256="stream", model_sha256="model")
+    restored = BlockwiseExperimentalPositionAdapter(
+        model, max_positions=100, block_size=5, window=4, sink_tokens=2
+    )
+    position = restore_checkpoint(
+        restored,
+        checkpoint,
+        stream_sha256="stream",
+        model_sha256="model",
+        model_forward_calls=4,
+        device=torch.device("cpu"),
+    )
+    assert position == tokens.shape[1]
+    assert restored.model_forward_calls == 4
+
+
+def test_blockwise_attention_mask_preserves_future_token_invariance(model):
+    tokens = torch.tensor([[3, 4, 5, 6, 7, 8, 9, 10]])
+    changed = tokens.clone()
+    changed[0, -1] = 11
+    first = BlockwiseExperimentalPositionAdapter(
+        model, max_positions=100, block_size=8, window=3, sink_tokens=1
+    ).forward(tokens)
+    second = BlockwiseExperimentalPositionAdapter(
+        model, max_positions=100, block_size=8, window=3, sink_tokens=1
+    ).forward(changed)
+
+    torch.testing.assert_close(first[:, :-1], second[:, :-1], rtol=0, atol=0)

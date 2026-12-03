@@ -1,20 +1,28 @@
-"""Run the pinned SmolLM2 100,000-token position-extension experiment."""
+"""Run a pinned SmolLM2 position-extension experiment."""
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import platform
 import random
-import re
 import resource
+import subprocess
+import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
+from typing import Callable
 
 import torch
 import transformers
-from compat_adapter import ExperimentalPositionAdapter, ZetaLlamaAdapter
+from compat_adapter import (
+    BlockwiseExperimentalPositionAdapter,
+    ExperimentalPositionAdapter,
+    ZetaLlamaAdapter,
+)
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache
@@ -24,16 +32,144 @@ REVISION = "a10cc1512eabd3dde888204e902eca88bddb4951"
 WEIGHT_SHA256 = "e6bffe7435d7ddc10fd3b9a9efd429dafbacb1cb17015fb5562664e7532bf86e"
 TOKENIZER_SHA256 = "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c"
 CONFIG_SHA256 = "224f72354f10d617a359cc82ad15a3c96e866b9b2ffadb81997eeea9e88e22ee"
-STAGES = (8193, 10000, 16384, 25000, 50000, 65537, 75000, 90000, 100000)
-FACT_POSITIONS = (128, 2048, 8000, 16000, 25000, 50000, 75000, 90000)
+DEFAULT_STAGES = (8193, 10000, 16384, 25000, 50000, 65537, 75000, 90000, 100000, 150000)
+DEFAULT_FACT_POSITIONS = (128, 2048, 8000, 16000, 25000, 50000, 75000, 90000)
+STAGES = DEFAULT_STAGES
+FACT_POSITIONS = DEFAULT_FACT_POSITIONS
 WINDOW, SINKS, SEED = 64, 64, 20261117
 MAX_POSITIONS = 100512
+POSITION_EXTENSION_MARGIN = 512
+MIN_EXPERIMENT_TOKENS = 65_539
 CHECKPOINT_INTERVAL = 2048
 CHUNK_SIZE = 64
+DEFAULT_BLOCK_SIZE = 175
+GOVERNANCE_SEGMENT_LIMIT = 6_000
 ATOL, RTOL = 2e-4, 1e-4
 ROPE_ATOL = 5e-3
 BASELINE_PREFIX_LENGTH = 8064
 DEFAULT_CORPUS = Path.home() / ".cache/zeta-scaling-toolkit/tinyshakespeare.txt"
+
+
+def configure_experiment(
+    target_tokens: int, fact_positions: list[int] | tuple[int, ...] | None = None
+) -> None:
+    if isinstance(target_tokens, bool) or not isinstance(target_tokens, int):
+        raise ValueError("target_tokens must be an integer")
+    if target_tokens < MIN_EXPERIMENT_TOKENS:
+        raise ValueError(
+            f"target_tokens must be at least {MIN_EXPERIMENT_TOKENS} for the position-extension gates"
+        )
+    selected_positions = tuple(DEFAULT_FACT_POSITIONS if fact_positions is None else fact_positions)
+    if not selected_positions or any(
+        isinstance(position, bool)
+        or not isinstance(position, int)
+        or not 0 <= position < target_tokens
+        for position in selected_positions
+    ):
+        raise ValueError("fact positions must be nonempty integers within the target stream")
+    if any(left >= right for left, right in zip(selected_positions, selected_positions[1:])):
+        raise ValueError("fact positions must be strictly increasing")
+
+    global STAGES, FACT_POSITIONS, MAX_POSITIONS
+    STAGES = tuple(stage for stage in DEFAULT_STAGES if stage < target_tokens) + (target_tokens,)
+    FACT_POSITIONS = selected_positions
+    MAX_POSITIONS = target_tokens + POSITION_EXTENSION_MARGIN
+
+
+def governance_segment_records(target_tokens: int, processed_tokens: int) -> list[dict[str, object]]:
+    if target_tokens < 1 or not 0 <= processed_tokens <= target_tokens:
+        raise ValueError("invalid token counts for governance segmentation")
+    segments = []
+    for index, start in enumerate(range(0, target_tokens, GOVERNANCE_SEGMENT_LIMIT), 1):
+        end = min(start + GOVERNANCE_SEGMENT_LIMIT, target_tokens)
+        processed = max(0, min(processed_tokens, end) - start)
+        segments.append(
+            {
+                "segment_number": index,
+                "start_position": start,
+                "end_position_exclusive": end,
+                "tokens": end - start,
+                "processed_tokens": processed,
+                "status": (
+                    "completed"
+                    if processed_tokens >= end
+                    else "partial"
+                    if processed
+                    else "not_started"
+                ),
+            }
+        )
+    return segments
+
+
+def exact_value_match(answer: str, expected: object) -> bool:
+    return answer.strip() == str(expected)
+
+
+def summarize_retrieval(
+    facts: list[dict[str, object]],
+    retention: list[dict[str, object]],
+    *,
+    target_tokens: int,
+    native_position_limit: int,
+) -> dict[str, object]:
+    results_by_identifier = {str(result["identifier"]): result for result in retention}
+    position_counts = {
+        band: {"facts": 0, "attempted": 0, "exact_matches": 0, "accuracy": None}
+        for band in ("beginning", "middle", "end")
+    }
+    long_range = []
+    exact_matches = 0
+    for fact in facts:
+        position = int(fact["start"])
+        ratio = position / target_tokens
+        band = "beginning" if ratio < 1 / 3 else "middle" if ratio < 2 / 3 else "end"
+        counts = position_counts[band]
+        counts["facts"] += 1
+        result = results_by_identifier.get(str(fact["identifier"]))
+        if result is None:
+            continue
+        counts["attempted"] += 1
+        matched = result["exact_match"] is True
+        counts["exact_matches"] += int(matched)
+        exact_matches += int(matched)
+        distance = int(result["distance_from_query_start_tokens"])
+        if distance > native_position_limit:
+            long_range.append((position, matched))
+    for counts in position_counts.values():
+        if counts["attempted"]:
+            counts["accuracy"] = counts["exact_matches"] / counts["attempted"]
+    return {
+        "exact_match": {
+            "exact_matches": exact_matches,
+            "attempted": len(retention),
+            "expected_facts": len(facts),
+            "accuracy": exact_matches / len(retention) if retention else None,
+            "scoring": "decoded answer after strip must equal the stored value",
+        },
+        "long_range_retrieval": {
+            "distance_threshold_tokens": native_position_limit,
+            "eligible_attempted_facts": len(
+                [
+                    fact
+                    for fact in facts
+                    if int(
+                        results_by_identifier.get(str(fact["identifier"]), {}).get(
+                            "distance_from_query_start_tokens", 0
+                        )
+                    )
+                    > native_position_limit
+                ]
+            ),
+            "attempted": len(long_range),
+            "exact_matches": sum(matched for _, matched in long_range),
+            "accuracy": (
+                sum(matched for _, matched in long_range) / len(long_range) if long_range else None
+            ),
+            "fact_positions": [position for position, _ in long_range],
+        },
+        "position_accuracy": position_counts,
+    }
 
 
 def digest(path: Path) -> str:
@@ -46,6 +182,37 @@ def digest(path: Path) -> str:
 
 def token_digest(token_ids: list[int]) -> str:
     return hashlib.sha256(json.dumps(token_ids, separators=(",", ":")).encode()).hexdigest()
+
+
+def source_provenance() -> dict[str, object]:
+    repository = Path(__file__).resolve().parents[2]
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    status = subprocess.run(
+        ["git", "status", "--short"],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    diff = subprocess.run(
+        ["git", "diff", "--binary", "HEAD"],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return {
+        "source_commit": commit,
+        "source_worktree_dirty": bool(status),
+        "source_worktree_status": status,
+        "source_worktree_diff_sha256": hashlib.sha256(diff.encode()).hexdigest(),
+    }
 
 
 def safe_write_json(path: Path, value: object) -> None:
@@ -64,6 +231,63 @@ def safe_write_json(path: Path, value: object) -> None:
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
+
+
+def build_native_event_sink(
+    output_dir: Path,
+    experiment_id: str,
+    action_id: str,
+    facts: list[dict[str, object]],
+    stream_sha256: str,
+    recall_source: Path,
+    stability_source: Path,
+) -> Callable[[str, dict[str, object]], None]:
+    sys.path.insert(0, str(recall_source.resolve()))
+    sys.path.insert(0, str(stability_source.resolve()))
+    fact_ledger_type = importlib.import_module("deeptrace.fact_ledger").FactLedger
+    process_monitor_type = importlib.import_module("monitor").ProcessMonitor
+    from zeta_scaling_toolkit.native_events import NativeEventLog
+
+    attempt = output_dir / "attempts" / action_id
+    fact_ledger = fact_ledger_type(
+        attempt / "recall" / "native_event_log.jsonl", experiment_id, action_id
+    )
+    process_monitor = process_monitor_type(
+        attempt / "stability" / "native_event_log.jsonl", experiment_id, action_id
+    )
+    for fact in facts:
+        fact_ledger.preserve(
+            identifier=str(fact["identifier"]),
+            text=str(fact["text"]),
+            source=stream_sha256,
+            start=int(fact["start"]),
+            end=int(fact["end"]),
+        )
+    event_log = NativeEventLog(
+        attempt / "zeta" / "native_event_log.jsonl",
+        experiment_id=experiment_id,
+        action_id=action_id,
+        parent_action_id=experiment_id,
+        consumers=(fact_ledger.ingest, process_monitor.ingest),
+    )
+    process_monitor.sample()
+
+    def deliver(kind: str, details: dict[str, object]) -> None:
+        if kind == "model_block_forward":
+            first = int(details["first_position"])
+            segment_start = (first // GOVERNANCE_SEGMENT_LIMIT) * GOVERNANCE_SEGMENT_LIMIT
+            details = {
+                **details,
+                "segment_number": first // GOVERNANCE_SEGMENT_LIMIT + 1,
+                "segment_start_position": segment_start,
+                "segment_end_position_exclusive": segment_start + GOVERNANCE_SEGMENT_LIMIT,
+                "governance_request_limit_tokens": GOVERNANCE_SEGMENT_LIMIT,
+            }
+        event_log(kind, details)
+        if kind == "checkpoint_saved":
+            process_monitor.sample()
+
+    return deliver
 
 
 def available_memory_mib() -> float:
@@ -195,7 +419,7 @@ def build_stream(tokenizer, corpus_path: Path) -> tuple[list[int], list[dict[str
     encoded = backend_encode(tokenizer, rendered)
     if len(encoded.ids) < STAGES[-1]:
         raise ValueError(
-            f"tokenized corpus contains only {len(encoded.ids)} tokens; 100,000 are required"
+            f"tokenized corpus contains only {len(encoded.ids)} tokens; {STAGES[-1]:,} are required"
         )
     stream_ids = encoded.ids[: STAGES[-1]]
     for fact in facts:
@@ -203,7 +427,9 @@ def build_stream(tokenizer, corpus_path: Path) -> tuple[list[int], list[dict[str
         char_end = char_start + len(str(fact["text"]))
         token_start, token_end = find_token_span(encoded.offsets, char_start, char_end)
         if token_end > len(stream_ids):
-            raise ValueError(f"fact {fact['identifier']} falls beyond the 100,000-token stream")
+            raise ValueError(
+                f"fact {fact['identifier']} falls beyond the {len(stream_ids):,}-token stream"
+            )
         fact["start"] = token_start
         fact["end"] = token_end
         fact["distance_from_stream_end"] = len(stream_ids) - token_end
@@ -300,6 +526,22 @@ def run_correctness_gates(model, tokenizer, device: torch.device) -> dict[str, o
         model, max_positions=MAX_POSITIONS, window=4, sink_tokens=2
     )
     bounded_logits = bounded.forward(bounded_tokens)
+    blockwise = BlockwiseExperimentalPositionAdapter(
+        model,
+        max_positions=MAX_POSITIONS,
+        block_size=8,
+        window=4,
+        sink_tokens=2,
+    )
+    blockwise_logits = torch.cat(
+        (blockwise.forward(bounded_tokens[:, :8]), blockwise.forward(bounded_tokens[:, 8:])),
+        dim=1,
+    )
+    blockwise_parity = compare_logits(
+        "blockwise versus sequential bounded-cache prefill", blockwise_logits, bounded_logits
+    )
+    if blockwise_parity["out_of_tolerance"]:
+        raise AssertionError(f"blockwise cache parity failed: {blockwise_parity}")
     full_short = ZetaLlamaAdapter(model).forward(bounded_tokens)
     query = torch.arange(bounded_tokens.shape[1], device=device)
     key = torch.arange(bounded_tokens.shape[1], device=device)
@@ -390,6 +632,33 @@ def run_correctness_gates(model, tokenizer, device: torch.device) -> dict[str, o
     if not torch.isfinite(high_logits).all():
         raise AssertionError("high-position offset probe returned non-finite logits")
 
+    target_probe_start = STAGES[-1] - 4
+    target_probe = ExperimentalPositionAdapter(
+        model,
+        max_positions=MAX_POSITIONS,
+        window=3,
+        initial_position=target_probe_start,
+    )
+    target_probe_logits = target_probe.forward(tokens[:1, :4])
+    target_probe_layer = target_probe.cache.layers[0].storage
+    if (
+        target_probe_layer.next_position != STAGES[-1]
+        or target_probe_layer.positions.tolist() != [STAGES[-1] - 3, STAGES[-1] - 2, STAGES[-1] - 1]
+        or not torch.isfinite(target_probe_logits).all()
+    ):
+        raise AssertionError("actual-model probe failed at the requested final position")
+
+    native_limit = int(model.config.max_position_embeddings)
+    try:
+        ZetaLlamaAdapter(model).forward(
+            torch.zeros((1, native_limit + 1), dtype=torch.long, device=device)
+        )
+    except ValueError as error:
+        if "configured position limit" not in str(error):
+            raise
+    else:
+        raise AssertionError("the native adapter did not reject input beyond its configured limit")
+
     return {
         "status": "preflight_passed",
         "model_and_tokenizer_loading": {
@@ -413,6 +682,14 @@ def run_correctness_gates(model, tokenizer, device: torch.device) -> dict[str, o
             "full_vs_bounded_max_abs_difference": difference,
             "bounded_native_reference": bounded_parity,
         },
+        "blockwise_prefill": {
+            "status": "passed",
+            "preflight_tokens": len(bounded_ids[:16]),
+            "block_size_tokens": blockwise.block_size,
+            "model_forward_calls": blockwise.model_forward_calls,
+            "sequential_model_forward_calls": bounded.model_forward_calls,
+            "bounded_cache_reference": blockwise_parity,
+        },
         "attention_mask_and_eviction": {
             "status": "passed",
             "sink_positions": [0, 1],
@@ -430,22 +707,42 @@ def run_correctness_gates(model, tokenizer, device: torch.device) -> dict[str, o
         },
         "synthetic_high_position_offset_probe": {
             "status": "passed",
-            "history": "empty synthetic offset; not part of the 100K stream",
+            "history": "empty synthetic offset; not part of the contiguous stream",
             "processed_positions": [65_535, 65_536, 65_537, 65_538],
             "next_position": high_layer.next_position,
             "retained_positions": high_layer.positions.tolist(),
+        },
+        "native_adapter_limit_check": {
+            "status": "confirmed",
+            "configured_limit": native_limit,
+            "rejected_input_tokens": native_limit + 1,
+        },
+        "actual_model_target_position_probe": {
+            "status": "passed",
+            "history": "empty synthetic offset; not part of the contiguous stream",
+            "processed_positions": list(range(target_probe_start, STAGES[-1])),
+            "next_position": target_probe_layer.next_position,
+            "model_forward_calls": target_probe.model_forward_calls,
+            "finite_logits": True,
         },
         "contiguous_staged_run_beyond_65537": {"status": "pending"},
         "tolerances": {"logit_atol": ATOL, "logit_rtol": RTOL},
     }
 
 
-def expected_positions(end: int) -> list[int]:
-    return list(range(min(end, SINKS))) + list(range(max(SINKS, end - WINDOW), end))
+def expected_positions(
+    end: int, *, window: int = WINDOW, sink_tokens: int = SINKS
+) -> list[int]:
+    return list(range(min(end, sink_tokens))) + list(
+        range(max(sink_tokens, end - window), end)
+    )
 
 
 def check_cache(adapter: ExperimentalPositionAdapter, end: int) -> None:
-    expected = expected_positions(end)
+    first_storage = adapter.cache.layers[0].storage
+    expected = expected_positions(
+        end, window=first_storage.window, sink_tokens=first_storage.sink_tokens
+    )
     config = adapter.model.config
     for layer in adapter.cache.layers:
         storage = layer.storage
@@ -470,6 +767,7 @@ def save_checkpoint(
     *,
     stream_sha256: str,
     model_sha256: str,
+    experiment_id: str | None = None,
 ) -> None:
     tensors = {}
     for index, layer in enumerate(adapter.cache.layers):
@@ -494,9 +792,25 @@ def save_checkpoint(
                 "stream_sha256": stream_sha256,
                 "model_sha256": model_sha256,
                 "model_revision": REVISION,
+                "model_forward_calls": str(adapter.model_forward_calls),
+                "block_size": str(getattr(adapter, "block_size", 1)),
+                "window": str(adapter.cache.layers[0].storage.window),
+                "sink_tokens": str(adapter.cache.layers[0].storage.sink_tokens),
+                **({"experiment_id": experiment_id} if experiment_id else {}),
             },
         )
         os.replace(temp_path, path)
+        if adapter.event_sink is not None:
+            adapter.emit_event(
+                "checkpoint_saved",
+                {
+                    "path": str(path),
+                    "sha256": digest(path),
+                    "next_position": adapter.cache.get_seq_length(),
+                    "model_forward_calls": adapter.model_forward_calls,
+                    "experiment_id": experiment_id,
+                },
+            )
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
@@ -508,7 +822,9 @@ def restore_checkpoint(
     *,
     stream_sha256: str,
     model_sha256: str,
+    model_forward_calls: int,
     device: torch.device,
+    experiment_id: str | None = None,
 ) -> int:
     with safe_open(str(path), framework="pt", device=str(device)) as checkpoint:
         metadata = checkpoint.metadata()
@@ -519,9 +835,34 @@ def restore_checkpoint(
         or metadata.get("model_revision") != REVISION
     ):
         raise ValueError("checkpoint provenance does not match this experiment")
+    if (
+        experiment_id is not None
+        and metadata.get("experiment_id") is not None
+        and metadata["experiment_id"] != experiment_id
+    ):
+        raise ValueError("checkpoint experiment ID does not match this run")
     end = int(metadata["next_position"])
+    if model_forward_calls < 0 or model_forward_calls > end or (
+        metadata.get("model_forward_calls") is not None
+        and int(metadata["model_forward_calls"]) != model_forward_calls
+    ):
+        raise ValueError("checkpoint model forward count is inconsistent")
+    requested_block_size = getattr(adapter, "block_size", 1)
+    if metadata.get("block_size") is not None and int(metadata["block_size"]) != requested_block_size:
+        raise ValueError("checkpoint block size differs from the active adapter")
+    first_storage = adapter.cache.layers[0].storage
+    if (
+        metadata.get("window") is not None
+        and int(metadata["window"]) != first_storage.window
+    ) or (
+        metadata.get("sink_tokens") is not None
+        and int(metadata["sink_tokens"]) != first_storage.sink_tokens
+    ):
+        raise ValueError("checkpoint cache configuration differs from the active adapter")
     positions = tensors.pop("positions")
-    if positions.tolist() != expected_positions(end):
+    if positions.tolist() != expected_positions(
+        end, window=first_storage.window, sink_tokens=first_storage.sink_tokens
+    ):
         raise ValueError("checkpoint retained positions are inconsistent")
     for index, layer in enumerate(adapter.cache.layers):
         storage = layer.storage
@@ -532,6 +873,7 @@ def restore_checkpoint(
         layer.keys, layer.values = storage.keys, storage.values
         layer.is_initialized = True
     adapter.batch_size = 1
+    adapter.model_forward_calls = model_forward_calls
     check_cache(adapter, end)
     return end
 
@@ -677,7 +1019,7 @@ def short_fact_control(model, tokenizer, fact: dict[str, object], device: torch.
     cache = DynamicCache(config=model.config)
     generated, decode_seconds, decode_cpu = greedy_answer(model, cache, tokenizer, ids, 0, device)
     answer = tokenizer.decode(generated, skip_special_tokens=True)
-    exact = bool(re.search(rf"(?<!\d){re.escape(str(fact['value']))}(?!\d)", answer))
+    exact = exact_value_match(answer, fact["value"])
     return {
         "answer": answer,
         "exact_match": exact,
@@ -725,7 +1067,7 @@ def run_retention_queries(
         query_seconds = time.perf_counter() - query_begin
         query_cpu = time.process_time() - query_cpu_begin
         answer = tokenizer.decode(generated, skip_special_tokens=True)
-        exact = bool(re.search(rf"(?<!\d){re.escape(str(fact['value']))}(?!\d)", answer))
+        exact = exact_value_match(answer, fact["value"])
         retained = set(branch.cache.layers[0].storage.positions.tolist())
         fact_positions = set(range(int(fact["start"]), int(fact["end"])))
         fully_retained = fact_positions.issubset(retained)
@@ -762,6 +1104,7 @@ def run_retention_queries(
                 "decode_seconds": decode_seconds,
                 "decode_cpu_seconds": decode_cpu,
                 "final_cache_next_position": branch.cache.get_seq_length(),
+                "model_forward_calls": branch.model_forward_calls,
                 "finite_logits": True,
             }
         )
@@ -842,7 +1185,7 @@ def run_native_baseline(
             model, branch_cache, tokenizer, suffix, prefix_length, device
         )
         answer = tokenizer.decode(generated, skip_special_tokens=True)
-        exact = bool(re.search(rf"(?<!\d){re.escape(str(fact['value']))}(?!\d)", answer))
+        exact = exact_value_match(answer, fact["value"])
         results.append(
             {
                 "identifier": fact["identifier"],
@@ -894,15 +1237,19 @@ def checkpoint_entry(
     device: torch.device,
     stream_sha256: str,
     path: Path,
+    *,
+    experiment_id: str,
 ) -> dict[str, object]:
     elapsed = time.perf_counter() - started
     return {
+        "experiment_id": experiment_id,
         "processed_tokens": end,
         "first_position": 0,
         "last_position": end - 1,
         "elapsed_seconds": elapsed,
         "interval_seconds": time.perf_counter() - last_checkpoint,
         "tokens_per_second": end / elapsed if elapsed else None,
+        "model_forward_calls": adapter.model_forward_calls,
         "peak_rss_mib": peak_rss_mib(),
         "peak_gpu_memory_mib": peak_gpu_memory_mib(device),
         "available_memory_mib": available_memory_mib(),
@@ -934,13 +1281,41 @@ def write_final_report(
             f"{'yes' if result and result['fact_fully_retained_after_query'] else 'no' if result else 'not run'} |"
         )
     native_completed = [entry for entry in native if entry.get("status") == "completed"]
+    target_tokens = int(resources.get("requested_tokens", DEFAULT_STAGES[-1]))
+    retrieval_metrics = resources.get("retrieval_metrics", {})
+    exact_metrics = retrieval_metrics.get("exact_match", {})
+    long_range_metrics = retrieval_metrics.get("long_range_retrieval", {})
+    position_metrics = retrieval_metrics.get("position_accuracy", {})
+    exact_accuracy = exact_metrics.get("accuracy")
+    long_range_accuracy = long_range_metrics.get("accuracy")
+    position_rows = [
+        f"| {band} | {counts['exact_matches']}/{counts['attempted']} | "
+        f"{counts['accuracy'] if counts['accuracy'] is not None else 'not run'} |"
+        for band, counts in position_metrics.items()
+    ]
     lines = [
         "# Final report",
         "",
         f"**Status: {status}.**",
         "",
-        f"Processed {processed_tokens:,} of 100,000 contiguous tokenizer-produced tokens.",
-        "The 100,000-token processing result is separate from useful-context retention.",
+        f"Processed {processed_tokens:,} of {target_tokens:,} contiguous tokenizer-produced tokens.",
+        f"The {target_tokens:,}-token processing result is separate from useful-context retention.",
+        "",
+        "## Retrieval accuracy",
+        "",
+        f"- Exact-match accuracy: {exact_metrics.get('exact_matches', 0)}/"
+        f"{exact_metrics.get('attempted', 0)} "
+        f"({exact_accuracy if exact_accuracy is not None else 'not run'}).",
+        f"- Long-range retrieval (more than "
+        f"{long_range_metrics.get('distance_threshold_tokens', 'not recorded')} tokens from query): "
+        f"{long_range_metrics.get('exact_matches', 0)}/"
+        f"{long_range_metrics.get('attempted', 0)} "
+        f"({long_range_accuracy if long_range_accuracy is not None else 'not run'}).",
+        "- Position accuracy by stream thirds:",
+        "",
+        "| Position band | Exact matches / attempted | Accuracy |",
+        "|---|---:|---:|",
+        *position_rows,
         "",
         "## Fact retrieval",
         "",
@@ -955,9 +1330,15 @@ def write_final_report(
         "",
         f"The native model's configured context length is 8,192 tokens. The matched native prefix run used "
         f"{resources.get('native_prefix_tokens', 'not recorded')} tokens, with query prompts kept within that configured "
-        "limit where possible. It is not a matched 100,000-token baseline.",
+        f"limit where possible. It is not a matched {target_tokens:,}-token baseline.",
         f"Completed native fact queries: {len(native_completed)} of {len(native)}.",
-        "The experimental path processes a single 100,000-token stream; the native baseline is only a same-stream prefix.",
+        f"The experimental path processes a single {target_tokens:,}-token stream; "
+        "the native baseline is only a same-stream prefix.",
+        f"The native adapter limit was verified at {resources.get('native_position_limit', 'not recorded')} tokens. "
+        f"The experimental adapter limit was {resources.get('experimental_position_limit', 'not recorded')} tokens "
+        "using native unscaled RoPE; this is position extrapolation, not native model support.",
+        f"Model calls for contiguous stream tokens: "
+        f"{resources.get('stream_model_forward_calls', 'not recorded')}.",
         "",
         "## Resources",
         "",
@@ -970,7 +1351,7 @@ def write_final_report(
         "",
         "## Scientific conclusion",
         "",
-        "No compute or latency savings are claimed: there is no matched native 100K full-history baseline. "
+        f"No compute or latency savings are claimed: there is no matched native {target_tokens:,} full-history baseline. "
         "Processing tokens, retaining useful information, reducing reprocessed tokens, and reducing compute are distinct claims. "
         "No numeric context-retention pass threshold was supplied, so this report does not assign CONTEXT RETENTION PASS.",
         "",
@@ -985,13 +1366,35 @@ def main() -> None:
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
+    parser.add_argument("--target-tokens", type=int, default=100_000)
+    parser.add_argument("--block-size", type=int, default=DEFAULT_BLOCK_SIZE)
+    parser.add_argument("--fact-positions", type=int, nargs="+", default=None)
     parser.add_argument("--max-seconds", type=float, default=43_200)
     parser.add_argument("--min-available-mib", type=float, default=1024)
+    parser.add_argument("--experiment-id")
+    parser.add_argument("--recall-source", type=Path)
+    parser.add_argument("--stability-source", type=Path)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--preflight-only", action="store_true")
     args = parser.parse_args()
-    if args.max_seconds <= 0 or args.min_available_mib < 1024:
+    experiment_id = args.experiment_id or uuid.uuid4().hex
+    try:
+        canonical_experiment_id = uuid.UUID(experiment_id).hex
+    except ValueError as exc:
+        raise ValueError("--experiment-id must be a UUID in 32-character hex form") from exc
+    if canonical_experiment_id != experiment_id:
+        raise ValueError("--experiment-id must use lowercase, 32-character UUID hex form")
+    if bool(args.recall_source) != bool(args.stability_source):
+        raise ValueError("--recall-source and --stability-source must be provided together")
+    attempt_id = uuid.uuid4().hex
+    configure_experiment(args.target_tokens, args.fact_positions)
+    if (
+        args.max_seconds <= 0
+        or args.min_available_mib < 1024
+        or not 1 <= args.block_size <= DEFAULT_BLOCK_SIZE
+    ):
         raise ValueError("invalid runtime or memory budget")
+    provenance = source_provenance()
     snapshot = args.snapshot.resolve()
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1015,6 +1418,10 @@ def main() -> None:
     if args.resume and has_completed_results(resource_path):
         print(f"experiment already has final results: {resource_path}", flush=True)
         return
+    for entry in load_progress(progress_path):
+        prior_experiment_id = entry.get("experiment_id")
+        if prior_experiment_id not in (None, experiment_id):
+            raise ValueError("progress log experiment ID does not match this run")
     for filename, expected in (
         ("model.safetensors", WEIGHT_SHA256),
         ("tokenizer.json", TOKENIZER_SHA256),
@@ -1073,15 +1480,18 @@ def main() -> None:
     stream_ids, facts, corpus_sha256 = build_stream(tokenizer, args.corpus)
     stream_sha256 = token_digest(stream_ids)
     if len(stream_ids) != STAGES[-1]:
-        raise AssertionError("constructed stream does not contain exactly 100,000 tokens")
+        raise AssertionError(f"constructed stream does not contain exactly {STAGES[-1]:,} tokens")
 
     progress_entries = load_progress(progress_path)
+    prior_prefill_seconds = 0.0
     if args.resume:
         correctness = json.loads(correctness_path.read_text(encoding="utf-8"))
         if correctness.get("status") not in ("preflight_passed", "all_gates_passed"):
             raise ValueError("the recorded correctness gates do not permit resumption")
         if correctness.get("stream_sha256") != stream_sha256:
             raise ValueError("the deterministic input stream differs from the recorded run")
+        if correctness.get("experiment_id") not in (None, experiment_id):
+            raise ValueError("correctness record experiment ID does not match this run")
         if not stream_path.is_file():
             raise FileNotFoundError("the recorded stream token file is missing")
         with safe_open(str(stream_path), framework="pt", device="cpu") as stream_file:
@@ -1106,7 +1516,8 @@ def main() -> None:
                 "tokenizer_sha256": tokenizer_sha256,
                 "stream_sha256": stream_sha256,
                 "corpus_sha256": corpus_sha256,
-                "source_commit": "ee3a7c8f5702b73ae8e2c2dc2d73930b09efa2ed",
+                "experiment_id": experiment_id,
+                **provenance,
             }
         )
         safe_write_json(correctness_path, preflight)
@@ -1120,6 +1531,8 @@ def main() -> None:
                 "token_count": str(len(stream_ids)),
             },
         )
+    preflight["experiment_id"] = experiment_id
+    safe_write_json(correctness_path, preflight)
     if args.preflight_only:
         print(
             f"preflight status: {preflight['status']}; stream sha256: {stream_sha256}",
@@ -1136,8 +1549,37 @@ def main() -> None:
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
-    adapter = ExperimentalPositionAdapter(
-        model, max_positions=MAX_POSITIONS, window=WINDOW, sink_tokens=SINKS
+    event_sink: Callable[[str, dict[str, object]], None] | None = None
+    if args.recall_source and args.stability_source:
+        event_sink = build_native_event_sink(
+            output_dir,
+            experiment_id,
+            attempt_id,
+            facts,
+            stream_sha256,
+            args.recall_source,
+            args.stability_source,
+        )
+    adapter = BlockwiseExperimentalPositionAdapter(
+        model,
+        max_positions=MAX_POSITIONS,
+        block_size=args.block_size,
+        window=WINDOW,
+        sink_tokens=SINKS,
+        event_sink=event_sink,
+    )
+    adapter.emit_event(
+        "experiment_started",
+        {
+            "experiment_id": experiment_id,
+            "attempt_id": attempt_id,
+            "model_id": MODEL_ID,
+            "model_revision": REVISION,
+            "requested_tokens": STAGES[-1],
+            "stream_sha256": stream_sha256,
+            "block_size_tokens": args.block_size,
+            "governance_request_limit_tokens": GOVERNANCE_SEGMENT_LIMIT,
+        },
     )
     offset = 0
     previous_checkpoint_time = time.perf_counter()
@@ -1145,6 +1587,9 @@ def main() -> None:
         last_entry = progress_entries[-1]
         offset = int(last_entry["processed_tokens"])
         path = Path(str(last_entry["checkpoint"]))
+        model_forward_calls = int(last_entry.get("model_forward_calls", offset))
+        if model_forward_calls < 0 or model_forward_calls > offset:
+            raise ValueError("model forward count is inconsistent with the durable checkpoint")
         if not path.is_absolute():
             path = output_dir / path
         if not path.is_file():
@@ -1154,11 +1599,23 @@ def main() -> None:
             path,
             stream_sha256=stream_sha256,
             model_sha256=model_sha256,
+            model_forward_calls=model_forward_calls,
             device=device,
+            experiment_id=experiment_id,
         )
         if restored != offset:
             raise ValueError("checkpoint position differs from progress.jsonl")
-    prefill_started = time.perf_counter()
+        adapter.emit_event(
+            "checkpoint_recovered",
+            {
+                "path": str(path),
+                "sha256": digest(path),
+                "next_position": restored,
+                "model_forward_calls": model_forward_calls,
+            },
+        )
+        prior_prefill_seconds = float(last_entry.get("elapsed_seconds", 0.0))
+    prefill_started = time.perf_counter() - prior_prefill_seconds
     status = "running"
     reason = None
     stage_targets = [stage for stage in STAGES if stage > offset]
@@ -1183,7 +1640,11 @@ def main() -> None:
                 next_target = min(next_target, next_periodic)
             if next_stage_index < len(stage_targets):
                 next_target = min(next_target, stage_targets[next_stage_index])
-            end = min(offset + CHUNK_SIZE, next_target)
+            next_segment_boundary = (
+                (offset // GOVERNANCE_SEGMENT_LIMIT) + 1
+            ) * GOVERNANCE_SEGMENT_LIMIT
+            next_target = min(next_target, next_segment_boundary)
+            end = min(offset + args.block_size, next_target)
             chunk = torch.tensor(stream_ids[offset:end], dtype=torch.long, device=device)[None, :]
             position_ids = torch.arange(offset, end, dtype=torch.long, device=device)[None, :]
             logits = adapter.forward(chunk, position_ids=position_ids)
@@ -1196,7 +1657,11 @@ def main() -> None:
             if requested_stage or periodic_checkpoint:
                 path = checkpoint_path(output_dir, offset)
                 save_checkpoint(
-                    adapter, path, stream_sha256=stream_sha256, model_sha256=model_sha256
+                    adapter,
+                    path,
+                    stream_sha256=stream_sha256,
+                    model_sha256=model_sha256,
+                    experiment_id=experiment_id,
                 )
                 entry = checkpoint_entry(
                     offset,
@@ -1206,7 +1671,9 @@ def main() -> None:
                     device,
                     stream_sha256,
                     path.relative_to(output_dir),
+                    experiment_id=experiment_id,
                 )
+                entry["checkpoint_sha256"] = digest(path)
                 append_progress(progress_path, entry)
                 progress_entries.append(entry)
                 previous_checkpoint_time = time.perf_counter()
@@ -1247,11 +1714,50 @@ def main() -> None:
             native_seconds = 0.0
         else:
             query_started = time.perf_counter()
-            retention = run_retention_queries(model, tokenizer, adapter, facts, offset, device)
+            try:
+                retention = run_retention_queries(model, tokenizer, adapter, facts, offset, device)
+                for result in retention:
+                    adapter.emit_event(
+                        "retention_query_completed",
+                        {
+                            "fact_id": result["identifier"],
+                            "fact_position": result["start"],
+                            "source_sha256": stream_sha256,
+                            "exact_match": result["exact_match"],
+                            "short_prompt_control_exact_match": result["short_prompt_control"][
+                                "exact_match"
+                            ],
+                            "distance_from_query_start_tokens": result[
+                                "distance_from_query_start_tokens"
+                            ],
+                            "query_seconds": result["query_seconds"],
+                            "model_forward_calls": result["model_forward_calls"],
+                        },
+                    )
+            except Exception as exc:
+                status = "failed"
+                reason = f"retention evaluation failed: {type(exc).__name__}: {exc}"
+                error = exc
+                adapter.emit_event(
+                    "retention_query_failed",
+                    {"error_type": type(exc).__name__, "message": str(exc)},
+                )
             query_seconds = time.perf_counter() - query_started
-            native_started = time.perf_counter()
-            native = run_native_baseline(model, tokenizer, stream_ids, facts, device)
-            native_seconds = time.perf_counter() - native_started
+            native_seconds = None
+            if status == "completed":
+                native_started = time.perf_counter()
+                try:
+                    native = run_native_baseline(model, tokenizer, stream_ids, facts, device)
+                except Exception as exc:
+                    status = "failed"
+                    reason = f"native baseline evaluation failed: {type(exc).__name__}: {exc}"
+                    error = exc
+                    adapter.emit_event(
+                        "native_baseline_failed",
+                        {"error_type": type(exc).__name__, "message": str(exc)},
+                    )
+                else:
+                    native_seconds = time.perf_counter() - native_started
             write_jsonl(retention_path, retention)
             write_jsonl(native_path, native)
         evaluation = {
@@ -1261,12 +1767,66 @@ def main() -> None:
         }
     else:
         evaluation = {"query_seconds": None, "native_baseline_seconds": None}
+    retrieval_metrics = summarize_retrieval(
+        facts,
+        retention,
+        target_tokens=STAGES[-1],
+        native_position_limit=int(model.config.max_position_embeddings),
+    )
+    final_event = (
+        "experiment_completed"
+        if status == "completed"
+        else "experiment_failed"
+        if status == "failed"
+        else "experiment_interrupted"
+    )
+    adapter.emit_event(
+        final_event,
+        {
+            "status": status,
+            "processed_tokens": offset,
+            "final_position": offset - 1 if offset else None,
+            "model_forward_calls": adapter.model_forward_calls,
+            "elapsed_seconds": prefill_seconds,
+            "stream_sha256": stream_sha256,
+            "retrieval_exact_matches": retrieval_metrics["exact_match"]["exact_matches"],
+            "retrieval_attempted": retrieval_metrics["exact_match"]["attempted"],
+            "reason": reason,
+        },
+    )
     total_elapsed = time.perf_counter() - started
+    segment_records = governance_segment_records(STAGES[-1], offset)
     resource_results = {
+        "experiment_id": experiment_id,
+        "attempt_id": attempt_id,
         "status": status,
         "reason": reason,
         "processed_tokens": offset,
         "requested_tokens": STAGES[-1],
+        "checkpoint_milestones": [stage for stage in STAGES if stage % 50_000 == 0],
+        "resume_offset_tokens": offset if args.resume else 0,
+        "prior_prefill_seconds": prior_prefill_seconds,
+        "final_position": offset - 1 if offset else None,
+        "stream_model_forward_calls": adapter.model_forward_calls,
+        "optimization": {
+            "mode": "causal_blockwise_prefill",
+            "block_size_tokens": args.block_size,
+            "cache_window_tokens": WINDOW,
+            "sink_tokens": SINKS,
+        },
+        "governance_segmentation": {
+            "request_limit_tokens": GOVERNANCE_SEGMENT_LIMIT,
+            "execution_scope": "local model inference; no external model request was sent to MathMesh",
+            "segment_count": len(segment_records),
+            "segments": segment_records,
+        },
+        "native_position_limit": int(model.config.max_position_embeddings),
+        "experimental_position_limit": MAX_POSITIONS,
+        "position_extension_probe": preflight["actual_model_target_position_probe"],
+        "native_adapter_limit_check": preflight["native_adapter_limit_check"],
+        "seed": SEED,
+        "fact_positions": [int(fact["target_position"]) for fact in facts],
+        "source_provenance": provenance,
         "model_load_seconds": model_load_seconds,
         "prefill_seconds": prefill_seconds,
         "tokens_per_second": offset / prefill_seconds if prefill_seconds else None,
@@ -1286,13 +1846,14 @@ def main() -> None:
             "max_seconds": args.max_seconds,
             "minimum_available_memory_mib": args.min_available_mib,
         },
-        "retention_exact_matches": sum(bool(item["exact_match"]) for item in retention),
+        "retention_exact_matches": retrieval_metrics["exact_match"]["exact_matches"],
         "retention_fact_count": len(retention),
+        "retrieval_metrics": retrieval_metrics,
         "native_completed_queries": sum(item.get("status") == "completed" for item in native),
     }
     safe_write_json(resource_path, resource_results)
     final_status = (
-        "100K PROCESSING PASS"
+        f"{STAGES[-1]:,} TOKEN PROCESSING PASS"
         if status == "completed" and len(retention) == len(facts)
         else "PARTIAL"
         if offset > 0

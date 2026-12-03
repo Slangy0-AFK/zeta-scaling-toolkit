@@ -159,9 +159,9 @@ def streaming_mask(
 class StreamingKVCache:
     """Detached inference cache retaining initial sinks and a bounded recent window.
 
-    Append one position at a time. Returned int64 positions are absolute and
-    should be used when applying position encodings. Cached tensors are detached
-    and this cache does not support backpropagation through previous tokens.
+    Append single positions or contiguous blocks. Returned int64 positions are
+    absolute and should be used when applying position encodings. Cached tensors
+    are detached and this cache does not support backpropagation through prior tokens.
     """
 
     def __init__(self, window: int, sink_tokens: int) -> None:
@@ -183,12 +183,30 @@ class StreamingKVCache:
             raise TypeError("key and value must be tensors")
         if key.ndim < 2 or value.ndim < 2 or key.shape[-2] != 1 or value.shape[-2] != 1:
             raise ValueError("key and value must each contain one position")
+        return self.append_block(key, value)
+
+    def append_block(
+        self, key: torch.Tensor, value: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Append a contiguous block, retaining only sinks and the recent window."""
+        if not isinstance(key, torch.Tensor) or not isinstance(value, torch.Tensor):
+            raise TypeError("key and value must be tensors")
+        if key.ndim < 2 or value.ndim < 2 or key.shape[-2] < 1 or value.shape[-2] < 1:
+            raise ValueError("key and value must each contain at least one position")
+        if key.shape[-2] != value.shape[-2]:
+            raise ValueError("key and value sequence lengths must match")
         if key.shape[:-1] != value.shape[:-1] or key.device != value.device:
             raise ValueError("key and value batch shapes and devices must match")
         key, value = key.detach(), value.detach()
-        position = torch.tensor([self.next_position], dtype=torch.int64, device=key.device)
+        block_length = key.shape[-2]
+        positions = torch.arange(
+            self.next_position,
+            self.next_position + block_length,
+            dtype=torch.int64,
+            device=key.device,
+        )
         if self.keys is None:
-            keys, values, positions = key, value, position
+            keys, values = key, value
         else:
             assert self.values is not None and self.positions is not None
             if (
@@ -202,12 +220,13 @@ class StreamingKVCache:
                 raise ValueError("new keys and values must match the existing cache")
             keys = torch.cat((self.keys, key), dim=-2)
             values = torch.cat((self.values, value), dim=-2)
-            positions = torch.cat((self.positions, position))
-        keep = (positions < self.sink_tokens) | (positions >= self.next_position - self.window + 1)
+            positions = torch.cat((self.positions, positions))
+        end_position = self.next_position + block_length
+        keep = (positions < self.sink_tokens) | (positions >= end_position - self.window)
         self.keys = keys[..., keep, :]
         self.values = values[..., keep, :]
         self.positions = positions[keep]
-        self.next_position += 1
+        self.next_position = end_position
         return self.keys, self.values, self.positions
 
     def clear(self) -> None:

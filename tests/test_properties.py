@@ -1303,6 +1303,23 @@ def test_streaming_kv_cache_retains_sinks_and_window_with_bounded_memory():
     assert cache.keys is None and cache.values is None and cache.positions is None
 
 
+def test_streaming_kv_cache_block_append_matches_single_position_appends():
+    keys = torch.arange(24, dtype=torch.float32).reshape(1, 1, 8, 3)
+    values = keys + 1
+    sequential = StreamingKVCache(window=3, sink_tokens=2)
+    blockwise = StreamingKVCache(window=3, sink_tokens=2)
+    for start, end in ((0, 4), (4, 5), (5, 8)):
+        for position in range(start, end):
+            sequential.append(keys[..., position : position + 1, :], values[..., position : position + 1, :])
+        blockwise.append_block(keys[..., start:end, :], values[..., start:end, :])
+
+    assert blockwise.next_position == sequential.next_position == 8
+    assert torch.equal(blockwise.positions, sequential.positions)
+    assert torch.equal(blockwise.keys, sequential.keys)
+    assert torch.equal(blockwise.values, sequential.values)
+    assert blockwise.positions.tolist() == [0, 1, 5, 6, 7]
+
+
 def test_streaming_kv_cache_attention_matches_dense_mask():
     torch.manual_seed(83)
     keys = torch.randn(1, 12, 4)
