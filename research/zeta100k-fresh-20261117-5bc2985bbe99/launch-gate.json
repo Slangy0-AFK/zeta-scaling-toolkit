@@ -1,0 +1,17 @@
+{
+  "run_id": "zeta100k-fresh-20261117-5bc2985bbe99",
+  "status": "blocked_before_full_launch",
+  "checked_at_utc": "2026-11-17T20:43:55.780977Z",
+  "blocking_check": "available_memory_mib",
+  "required_available_memory_mib": 3584,
+  "last_available_memory_mib": 2794,
+  "shortfall_mib": 790,
+  "connected_preflight_error": "RuntimeError: insufficient available memory to load the model safely",
+  "standalone_preflight": "passed",
+  "integrated_model_preflight": "not_passed",
+  "full_run_started": false,
+  "processed_tokens": 0,
+  "old_run_resumed": false,
+  "zeta_numerical_configuration_changed": false,
+  "decision": "Do not launch until memory and integrated qualification gates pass."
+}
