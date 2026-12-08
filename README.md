@@ -221,10 +221,9 @@ The later retrieval diagnostics were separate experiments:
 | 8,192-token retrieval diagnostic | 0/3 exact matches; 3/3 positive controls; negative control passed. | Separate diagnostic with new model and cache instances. |
 | 16,384-token retrieval diagnostic | 0/4 exact matches; 4/4 positive controls; negative control passed. | Separate diagnostic with new model and cache instances. |
 
-Neither short diagnostic replaced, modified, resumed, or reran the original
-100K experiment. Keep each result attributed to its own experiment; do not
-combine the 8,192- or 16,384-token diagnostic results with the original 100K
-processing results.
+The short diagnostics are separate from the original 100K run. Keep each
+result attributed to its own run, and report the 8,192- and 16,384-token
+diagnostics separately from the original 100K processing results.
 
 ### Interpretation and evidence
 
