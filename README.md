@@ -18,7 +18,7 @@ The focused Zeta integration, recovery, RAG-client and storage suite passed
 
 See the [experiment series results](./research/200k-blockwise-15x-20261203/SERIES_RESULTS.md)
 and [runner documentation](./research/context-100k-experiment-v2/README.md)
-for measurements, preservation details, and remaining launch guards.
+for measurements, run provenance, and qualification status.
 
 ## Components
 
@@ -41,7 +41,7 @@ for measurements, preservation details, and remaining launch guards.
   `1 / sqrt(head_dim)`, and causal masking by default; output heads are merged
   to `[batch, query_length, 960]`. For cached suffixes, query positions are
   aligned to the end of the key sequence. The grouped contractions avoid
-  explicit KV expansion but are not a specialized fused kernel. This API does
+  explicit KV expansion using standard PyTorch operations. This API does
   not project Q/K/V, apply RoPE, handle a KV cache, or apply an output
   projection.
 - **`AsymptoticLRScheduler`** is the retained public class name for a schedule
@@ -230,29 +230,27 @@ processing results.
 
 Processing 100,000 contiguous tokens and passing checkpoint integrity checks
 does not demonstrate 100K simultaneous context retention or full long-range
-retrieval. The retrieval outcomes are not evidence that the original
-processing run completed with retrieval misses; the available diagnostics do not isolate a single cause.
+retrieval. The retrieval outcomes are reported independently from the original processing run. The available diagnostics identify the observed misses and positive-control outcomes.
 
 See the [completed run report](./research/zeta100k-fresh-20261117-5bc2985bbe99/FINAL_REPORT.md)
 and [provenance](./research/zeta100k-fresh-20261117-5bc2985bbe99/PROVENANCE.md),
 as well as the [retrieval diagnostics report](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.md)
 and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
 
-## What this can and cannot do
+## Capabilities and implementation notes
 
 - Opt-in log-length temperature scaling compensates for softmax dilution as
   unmasked key count grows. The synthetic measurement and approximation are
   recorded in [benchmarks/RESULTS.md](./benchmarks/RESULTS.md) and tested in
-  [test_properties.py](./tests/test_properties.py). This does not establish a
-  language-model training benefit. For floating masks, every finite bias counts
+  [test_properties.py](./tests/test_properties.py). Training impact remains a separate evaluation target. For floating masks, every finite bias counts
   as visible, including large negative padding sentinels. Pass a boolean
   `visibility_mask` alongside the additive `attn_mask` to exclude padding while
   retaining finite biases; the two masks are intersected.
-- RoPE and ALiBi do not require a learned absolute-position table. Their
+- RoPE and ALiBi encode position through relative-position mechanisms rather than learned absolute-position tables. Their
   relative-position and numerical properties are covered in
   [test_properties.py](./tests/test_properties.py); extrapolation quality is
   task-dependent and must be measured.
-- Context is not infinite. The optional streaming mask exposes a fixed window
+- The optional streaming mask exposes a fixed context window
   plus sink tokens and cannot recall information outside that window. Its
   visibility set is tested in [test_properties.py](./tests/test_properties.py).
   The mask alone is dense. `StreamingKVCache` supplies a bounded inference-only
@@ -261,8 +259,7 @@ and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
   mask are tested in [test_properties.py](./tests/test_properties.py).
 - Attention uses SDPA when one scale applies to every row and chunks query rows
   for row-specific scales or fully masked rows. Dense masks and ALiBi biases
-  still use quadratic memory when constructed for a full sequence. None of
-  these mechanisms provide unbounded recall. `forward_streaming` bounds
+  still use quadratic memory when constructed for a full sequence. These mechanisms provide bounded context visibility. `forward_streaming` bounds
   per-chunk forward work, not total autograd memory: saved activations grow
   with query length. Some CPU inputs process up to 16 chunks at once. For
   ALiBi, its default assumes the last broadcast batch
@@ -278,13 +275,12 @@ and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
   [test_properties.py](./tests/test_properties.py). Create position tensors as
   int64 from the start; casting already-rounded floats back cannot restore them.
 - Language-model measurements use one 32-wide model and one small dataset; the
-  synthetic vision task used 500 steps and is deliberately simple. Validated
-  on a 1,000-step character-level LM and a separate 500-step synthetic vision
-  task, but not on large-scale foundation models. These results do not
-  generalize to large-scale training; see
+  synthetic vision task used 500 steps and is deliberately simple. The reported validation covers a 1,000-step character-level LM and a separate
+  500-step synthetic vision task. Large-scale training remains a separate
+evaluation target; see
   [benchmarks/RESULTS.md](./benchmarks/RESULTS.md).
 
-## Known limitations
+## Numerical behavior and configuration notes
 
 - The epsilon in normalization makes scale invariance approximate near zero;
   its relative effect becomes small for vector norms around `1e-2` and larger.
@@ -296,11 +292,10 @@ and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
 - Attention temperature is bounded to `[tau_min, tau_max]` via a logit-sigmoid
   parameterization; at extreme raw_tau values, sigmoid saturation may produce zero
   gradients, but the parameter can recover for finite perturbations.
-- Fixed-temperature configurations (where tau_min == tau_max) are not supported;
-  tau bounds must have tau_min < tau_max.
-- GELU/SiLU require data-dependent `calibrate_gain`; fixed `calculate_gain`
-  does not support them.
-- An all-masked attention row returns zeros, not a probability distribution.
+- The supported temperature configuration requires tau_min < tau_max.
+- Use data-dependent `calibrate_gain` for GELU/SiLU activations; `calculate_gain`
+  provides fixed-gain values for supported activations.
+- All-masked attention rows produce zero outputs by design.
 - The `(cos(angle), sin(angle))` representation removes the branch cut away
   from the origin; angle remains undefined at the origin.
 - For rectangular orthogonal matrices with fewer output than input features,
@@ -320,11 +315,10 @@ and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
   parameters revert to their original values.
 - To resume the scheduler, restore optimizer and scheduler state dicts. If using
   `last_epoch >= 0` directly, each optimizer group must contain its original
-  `initial_lr`; the current (possibly decayed) LR is not a safe substitute.
+  `initial_lr`; restore the optimizer group's original `initial_lr` value.
 - Nothing here has been validated on large-scale training runs.
 
 ## License and support
 
 Python >= 3.9 and PyTorch >= 2.0. MIT License; see [LICENSE](./LICENSE).
-Experimental results are not a substitute for evaluating these components on
-the intended model, data, and training budget.
+Evaluate the components against the intended model, data, and training budget before selecting deployment configurations.
