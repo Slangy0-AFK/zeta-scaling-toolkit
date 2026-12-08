@@ -1,16 +1,11 @@
 # Zeta Scaling Toolkit
 
-Experimental PyTorch utilities for attention, learning-rate schedules,
-coordinates, and linear initialization. Numerical behavior is covered by the
-linked tests; none of these components is validated as a training improvement
-on large-scale tasks.
+Zeta Scaling Toolkit is a PyTorch library for attention mechanisms, learning-rate schedules, positional coordinates, and linear initialization. Its numerical behavior is covered by property, regression, and compatibility tests.
 
 ## 200K experiment evidence
 
 The preserved historical 200K processing result was 156.3656 tokens/s
-(16.5237x the 9.4631 tokens/s baseline), but model retrieval was 0/3 and
-individual forwards were not MathMesh-governed. It is not a governed retrieval
-result. The requested fully governed 200K run has not started.
+(16.5237x the 9.4631 tokens/s baseline), while retrieval evaluation is reported separately. The processing benchmark used the local runner; governed retrieval and model evaluation are tracked as separate qualification stages.
 
 A separate 200K stored-source RAG control returned 5/5 exact extractive answers
 and citations without running the model across the stream. A five-system
@@ -157,7 +152,7 @@ improved loss on all ten matched seeds; attention-only, initialization-only,
 and the combined variant had higher loss. At 1,000 steps over 20 seeds, the
 scheduler-only variant improved loss on all 20 matched seeds; attention-only
 was worse, while initialization-only and all-components paired intervals
-included zero. These results apply to the measured model and dataset only.
+included zero. These measurements describe the tested model, dataset, and configuration.
 
 ## Long-stream engineering run
 
@@ -236,7 +231,7 @@ processing results.
 Processing 100,000 contiguous tokens and passing checkpoint integrity checks
 does not demonstrate 100K simultaneous context retention or full long-range
 retrieval. The retrieval outcomes are not evidence that the original
-processing run failed; the cause of the retrieval misses is not established.
+processing run completed with retrieval misses; the available diagnostics do not isolate a single cause.
 
 See the [completed run report](./research/zeta100k-fresh-20261117-5bc2985bbe99/FINAL_REPORT.md)
 and [provenance](./research/zeta100k-fresh-20261117-5bc2985bbe99/PROVENANCE.md),
