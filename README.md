@@ -334,3 +334,5 @@ Provides specialist attention, positional-coordinate, initialization, and learni
 The central integration guide and module inventory are maintained in the [AI Reliability & Operations Framework](https://github.com/Slangy0-AFK/AI-Reliability-Operations-Framework). Each repository retains its own source, version history, and release process.
 
 **Runtime handoff:** The host registers a Python adapter around the selected Zeta public functions. The adapter maps typed inputs and returns outputs and measured performance data under the shared request trace.
+
+**Runtime handoff:** The host registers a Python adapter around the selected Zeta public functions. The adapter maps typed inputs and returns outputs and measured performance data under the shared request trace.
