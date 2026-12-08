@@ -322,3 +322,13 @@ evaluation target; see
 
 Python >= 3.9 and PyTorch >= 2.0. MIT License; see [LICENSE](./LICENSE).
 Evaluate the components against the intended model, data, and training budget before selecting deployment configurations.
+
+## Integration with the AI Reliability & Operations Framework
+
+**System role:** Compute and attention components.
+
+Provides specialist attention, positional-coordinate, initialization, and learning-rate components to workloads coordinated by the AI Reliability framework.
+
+**Connection contract:** A Python adapter imports the required Zeta components, translates the coordinator payload into typed inputs, and returns structured outputs and performance metadata.
+
+The central integration guide and module inventory are maintained in the [AI Reliability & Operations Framework](https://github.com/Slangy0-AFK/AI-Reliability-Operations-Framework). Each repository retains its own source, version history, and release process.
