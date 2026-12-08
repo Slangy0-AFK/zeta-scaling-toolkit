@@ -83,8 +83,7 @@ For development and tests:
 pip install -e ".[dev]"
 ```
 
-The repository's 0.5.1 package version is an unpublished candidate; PyPI
-currently provides 0.5.0. See the [0.5.1 release notes](./RELEASE_NOTES_v0.5.1.md).
+Version **0.5.1** is published on PyPI. See the [0.5.1 release notes](./RELEASE_NOTES_v0.5.1.md).
 
 ## Quick start
 
