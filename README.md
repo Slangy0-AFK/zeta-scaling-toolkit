@@ -60,8 +60,8 @@ for measurements, run provenance, and qualification status.
   [compatibility tests](./tests/test_zeta_toolkit.py).
 - **`make_corrected_linear`** applies orthogonal initialization scaled by a
   gain supported by `torch.nn.init.calculate_gain`; its default is ReLU gain.
-  GELU and SiLU are not supported as fixed gains. Use **`calibrate_gain`** with
-  representative sample data for sequential GELU/SiLU stacks. See
+  For sequential GELU and SiLU stacks, use **`calibrate_gain`** with
+  representative sample data to estimate an appropriate gain. See
   [initialization properties](./tests/test_properties.py) and
   [calibration regressions](./tests/test_hardening_regressions.py).
 
@@ -181,8 +181,8 @@ evidence; it was not rerun. Two separate short diagnostics returned 0/3 at
 8,192 tokens and 0/4 at 16,384 tokens. Their direct positive controls passed
 (3/3 and 4/4), as did both negative controls. Each queried fact was absent
 from the bounded cache after its question was prefetched. Eviction correlates
-with the misses, but these tests do not establish causation or rule out model
-and prompt limitations. These retrieval results are distinct from contiguous
+with the misses. Controlled tests are needed to separate cache effects from
+model and prompt effects. These retrieval results are distinct from contiguous
 stream processing, checkpoint/numerical integrity, and observer delivery;
 they are not failures of MathMesh or evidence that the processing pipeline
 failed.
@@ -228,9 +228,10 @@ processing results.
 
 ### Interpretation and evidence
 
-Processing 100,000 contiguous tokens and passing checkpoint integrity checks
-does not demonstrate 100K simultaneous context retention or full long-range
-retrieval. The retrieval outcomes are reported independently from the original processing run. The available diagnostics identify the observed misses and positive-control outcomes.
+The 100,000-token result measures contiguous-token processing and checkpoint
+integrity. Simultaneous context retention and long-range retrieval are separate
+evaluation dimensions, and their outcomes are reported independently from the
+processing run. The available diagnostics identify the observed misses and positive-control outcomes.
 
 See the [completed run report](./research/zeta100k-fresh-20261117-5bc2985bbe99/FINAL_REPORT.md)
 and [provenance](./research/zeta100k-fresh-20261117-5bc2985bbe99/PROVENANCE.md),
