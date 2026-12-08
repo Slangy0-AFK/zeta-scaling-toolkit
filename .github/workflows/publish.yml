@@ -4,47 +4,50 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
-    inputs:
-      version_tag:
-        description: 'Git tag to publish (e.g., v0.5.0)'
-        required: false
-        default: ''
 
 jobs:
   publish:
     name: Publish to PyPI
     runs-on: ubuntu-latest
+    environment:
+      name: publish
+      url: https://pypi.org/project/zeta-scaling-toolkit/
     permissions:
       contents: read
+      id-token: write
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install dependencies
+        run: python -m pip install --upgrade build twine
+
+      - name: Verify release tag matches package version
         run: |
-          python -m pip install --upgrade pip
-          pip install build twine
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open("pyproject.toml", "rb") as project_file:
+              version = tomllib.load(project_file)["project"]["version"]
+          expected_tag = f"v{version}"
+          if os.environ["GITHUB_REF_NAME"] != expected_tag:
+              raise SystemExit(
+                  f"release tag {os.environ['GITHUB_REF_NAME']} does not match {expected_tag}"
+              )
+          PY
 
       - name: Build distribution
-        run: python -m build
+        run: python -m build --outdir dist
 
-      - name: Publish to PyPI
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
-        run: |
-          twine upload dist/* --non-interactive --skip-existing
+      - name: Validate distributions
+        run: python -m twine check dist/*
 
-      - name: Verify published package
-        run: |
-          echo "Waiting for PyPI to index the package..."
-          sleep 10
-          pip install --upgrade zeta-scaling-toolkit==$(grep version pyproject.toml | head -1 | grep -oP '\d+\.\d+\.\d+')
-          python -c "import zeta_scaling_toolkit; print(f'Package installed successfully')"
+      - name: Publish to PyPI with trusted publishing
+        uses: pypa/gh-action-pypi-publish@v1.14.3

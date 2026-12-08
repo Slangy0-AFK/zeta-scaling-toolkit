@@ -1,17 +1,15 @@
-# GitHub Actions PyPI Publishing Setup (OIDC)
+# GitHub Actions PyPI Trusted Publishing
 
-This document explains how to configure PyPI publishing using GitHub Actions with OpenID Connect (OIDC) security.
+The `publish.yml` workflow uses PyPI Trusted Publishing (GitHub OIDC). It does
+not use an upload token or repository secret. The recorded v0.5.1 publishing
+workflow completed both the PyPI publish and post-publish verification on
+2026-11-18, and PyPI currently reports version 0.5.1. This verifies that the
+publisher worked at that time; review the account-side settings before each
+new release.
 
 ## Overview
 
 The repository includes a GitHub Actions workflow (`.github/workflows/publish.yml`) that automatically publishes tagged releases to PyPI using OIDC for secure, keyless authentication.
-
-**Benefits of OIDC:**
-- ✅ No static API tokens needed
-- ✅ Automatic token generation per publish
-- ✅ Tokens expire after use
-- ✅ Fine-grained permission control
-- ✅ Audit trail in GitHub Actions logs
 
 ## Configuration Steps
 
@@ -27,19 +25,21 @@ The repository includes a GitHub Actions workflow (`.github/workflows/publish.ym
    | **Owner** | `Slangy0-AFK` (your GitHub username) |
    | **Repository name** | `zeta-scaling-toolkit` |
    | **Workflow name** | `publish.yml` |
-   | **Environment name** | `publish` (optional but recommended) |
+   | **Environment name** | `publish` |
 
 4. Click "Add publisher"
-5. PyPI will show the pending publisher - it will activate once the first successful workflow run completes
+5. Confirm the publisher details exactly match the workflow's repository,
+   workflow filename, and environment before creating a release tag.
 
-### Step 2: Create GitHub Environment (Optional but Recommended)
+### Step 2: Configure the GitHub Environment
 
-For additional security, create a dedicated environment for publishing:
+Create the `publish` environment, which is part of the Trusted Publisher
+identity:
 
 1. Go to: https://github.com/Slangy0-AFK/zeta-scaling-toolkit/settings/environments
 2. Click "New environment"
 3. Name: `publish`
-4. (Optional) Add required reviewers who must approve each publish
+4. Add required reviewers if release approval is part of the repository's policy.
 5. Click "Configure environment"
 
 ### Step 3: Verify Workflow File
@@ -51,19 +51,18 @@ The workflow file is already in place:
 
 Key configuration:
 - **Trigger:** Automatically runs when tags matching `v*` are pushed
-- **Environment:** Uses the `publish` environment (if configured)
+- **Environment:** Uses the required `publish` environment
 - **Permissions:** Requests `id-token: write` for OIDC
-- **Action:** Uses `pypa/gh-action-pypi-publish@release/v1`
+- **Action:** Uses `pypa/gh-action-pypi-publish@v1.14.3`
+- **Credentials:** No API token, `PYPI_TOKEN` secret, or manual upload fallback
+- **Checks:** Verifies that the tag matches `pyproject.toml`, builds both
+  distributions, and runs `twine check` before publishing
 
-### Step 4: Test the Setup
+### Step 4: Confirm the Existing Setup
 
-Trigger a publish by pushing a tag:
-
-```bash
-# Already done for v0.5.0:
-git tag v0.5.0
-git push origin v0.5.0
-```
+The v0.5.1 workflow run completed its PyPI publish and post-publish
+verification on 2026-11-18. Confirm the current publisher identity in PyPI
+before publishing a new version.
 
 ### Step 5: Monitor the Workflow
 
@@ -91,12 +90,10 @@ permissions:
 ```
 
 ### Steps
-1. **Checkout** - Gets the repository code
-2. **Python Setup** - Installs Python 3.11
-3. **Dependencies** - Installs build tools
-4. **Build** - Creates wheel and source distributions
-5. **Publish** - Uses OIDC to authenticate and publish to PyPI
-6. **Verify** - Tests the published package
+1. Checkout the tagged commit and set up Python 3.12.
+2. Verify the tag matches `pyproject.toml`.
+3. Build the wheel and source distribution; validate them with Twine.
+4. Publish using the `publish` environment and OIDC identity.
 
 ## PyPI Trusted Publisher Links
 
@@ -106,86 +103,40 @@ permissions:
 
 ## Troubleshooting
 
-### Workflow shows "Pending publisher"
-- The PyPI publisher is awaiting the first successful workflow run
-- Once the workflow succeeds once, the publisher activates
-- Subsequent tags will work automatically
-
-### 401 Unauthorized
-- Check that the PyPI trusted publisher is properly configured
-- Verify the repository name, workflow name, and environment match exactly
-- Check that `id-token: write` permission is set in the workflow
-
-### Package already exists
-- The workflow includes `skip-existing: false` to overwrite if needed
-- Change to `skip-existing: true` to skip re-publishing the same version
+### Trusted publishing authentication fails
+- Verify the PyPI publisher uses owner `Slangy0-AFK`, repository
+  `zeta-scaling-toolkit`, workflow `publish.yml`, and environment `publish`.
+- Confirm the workflow has `id-token: write` permission and the GitHub
+  `publish` environment is available.
+- Do not replace OIDC with a token to bypass a failed identity check.
 
 ### Verification fails
 - PyPI indexing can take a few seconds
-- The workflow includes a 10-second wait
-- Check https://pypi.org/project/zeta-scaling-toolkit/ manually
-
-## Manual Testing (Backup)
-
-If automated publishing is needed immediately, you can also upload manually:
-
-```bash
-# Set your PyPI token
-export PYPI_TOKEN="pypi-AgEIc..."
-
-# Upload
-cd /workspaces/zeta-scaling-toolkit
-twine upload dist/zeta_scaling_toolkit-0.5.0*
-```
+- Check https://pypi.org/project/zeta-scaling-toolkit/ and the PyPI release
+  metadata after publication.
 
 ## Future Releases
 
-For v0.5.1 and beyond:
+For a future release:
 
 ```bash
-# Update version in pyproject.toml
-# Commit changes
-git add pyproject.toml
-git commit -m "Bump version to 0.5.1"
-
-# Tag the release
-git tag v0.5.1
-
-# Push both commit and tag
-git push origin main
-git push origin v0.5.1
-
-# GitHub Actions automatically runs publish workflow
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-## Environment Variables in Workflow
-
-The workflow respects your `pyproject.toml` configuration:
-- Version is read from `pyproject.toml`
-- Package name is read from `pyproject.toml`
-- No hardcoded values - single source of truth
+The tag must point to a reviewed commit whose package metadata has the same
+version. The workflow builds and validates the wheel and source distribution
+before requesting the PyPI OIDC publisher. Verify the resulting version on
+PyPI after the workflow completes.
 
 ## Security Best Practices
 
-✅ **Implemented:**
-- OIDC authentication (no static tokens)
-- GitHub environment for approvals (optional)
-- Automatic token expiration
-- Audit trail in Actions logs
-- Read-only repository access during publish
-
-✅ **Recommended:**
-- Configure the `publish` environment with required reviewers
-- Review workflow logs before publishing to production
-- Monitor PyPI project activity
-- Keep Python and dependencies updated in workflow
+- Configure release approvals on the `publish` environment.
+- Review the workflow run and verify the PyPI version after publication.
+- Keep GitHub Actions dependencies and Python runtime current.
 
 ## Support
 
 - GitHub Actions Documentation: https://docs.github.com/en/actions
 - PyPI Trusted Publishers: https://docs.pypi.org/trusted-publishers/
 - OpenID Connect: https://docs.github.com/en/actions/deployment/security-hardening-your-deployments/about-security-hardening-with-openid-connect
-
----
-
-**Status:** Ready to use. Just configure the PyPI trusted publisher as described above.

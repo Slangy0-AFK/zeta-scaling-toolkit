@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.2
+
+- Add a stable in-process adapter for the AI Reliability & Operations
+  Framework, including trace-preserving request validation, structured
+  successes and errors, and execution-budget reporting.
+- Export `ZetaAdapter`, `ZetaAdapterError`, and `handle_request` from the
+  installed package. The framework import path is
+  `zeta_scaling_toolkit.adapter:handle_request`.
+- Modernize SPDX license metadata and the minimum build backend version.
+
+## 0.5.1
 
 - Add versioned mid-trial checkpoint/resume infrastructure:
   - `TrialCheckpoint`: Atomic serialization of model, optimizer, scheduler, and RNG state (Python, PyTorch CPU, CUDA)

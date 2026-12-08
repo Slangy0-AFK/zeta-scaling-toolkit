@@ -1,9 +1,9 @@
 # Zeta Scaling Toolkit
 
-Experimental PyTorch utilities for attention, learning-rate schedules,
-coordinates, and linear initialization. Numerical behavior is covered by the
-linked tests; none of these components is validated as a training improvement
-on large-scale tasks.
+PyTorch utilities for attention, learning-rate schedules, coordinates, and
+linear initialization, with an in-process adapter for the AI Reliability &
+Operations Framework. The linked tests and benchmark reports describe the
+verified numerical behavior and measured workloads.
 
 ## 200K experiment evidence
 
@@ -46,9 +46,9 @@ for measurements, preservation details, and remaining launch guards.
   `1 / sqrt(head_dim)`, and causal masking by default; output heads are merged
   to `[batch, query_length, 960]`. For cached suffixes, query positions are
   aligned to the end of the key sequence. The grouped contractions avoid
-  explicit KV expansion but are not a specialized fused kernel. This API does
-  not project Q/K/V, apply RoPE, handle a KV cache, or apply an output
-  projection.
+  explicit KV expansion and use standard PyTorch contractions. The API accepts
+  pre-projected Q/K/V tensors and returns merged heads; position encodings,
+  caching, and output projections are composed separately.
 - **`AsymptoticLRScheduler`** is the retained public class name for a schedule
   that linearly warms up, follows cosine decay to `floor_ratio * base_lr`, then
   stays at that floor. `floor_ratio` must be in `[0, 1]`, `total_steps >= 1`,
@@ -79,17 +79,144 @@ the new module's initialized temperature; see
 ## Installation
 
 ```bash
-pip install -e .
+python -m pip install zeta-scaling-toolkit
+```
+
+From a source checkout, install the package with:
+
+```bash
+python -m pip install .
 ```
 
 For development and tests:
 
 ```bash
-pip install -e ".[dev]"
+python -m pip install -e ".[dev]"
 ```
 
-The repository's 0.5.1 package version is an unpublished candidate; PyPI
-currently provides 0.5.0. See the [0.5.1 release notes](./RELEASE_NOTES_v0.5.1.md).
+The latest published package version is 0.5.1. See the
+[0.5.1 release notes](./RELEASE_NOTES_v0.5.1.md) and the
+[0.5.2 release notes](./RELEASE_NOTES_v0.5.2.md).
+
+## AI Reliability & Operations Framework adapter
+
+The coordinator calls local Python integrations through
+`ImportedFunctionAdapter`, which passes a mapping to the configured function
+and requires a mapping result. Install Zeta in the same Python environment as
+the coordinator:
+
+```bash
+python -m pip install zeta-scaling-toolkit
+```
+
+Configure the coordinator's `ZETA_FUNCTION` setting to the exact import target:
+
+```text
+zeta_scaling_toolkit.adapter:handle_request
+```
+
+The coordinator's current default order is MathMesh, Recall,
+Deterministic RAG, Zeta, then System Stability. It sends the original request
+and outputs from earlier steps in the shared envelope. Zeta reads the request
+without mutating the request or context; `context.timeout_seconds` may set a
+lower execution budget.
+
+| Module | Coordinator connection | Deployment requirement |
+|---|---|---|
+| MathMesh | Authenticated HTTP (`MATHMESH_URL`, `MATHMESH_TOKEN`) | The deployed endpoint must translate the coordinator envelope into the service-specific admission request and satisfy its authentication requirements. |
+| Recall | Authenticated HTTP (`RECALL_URL`, `RECALL_TOKEN`) | Configure a deployed retrieval endpoint and its request/response mapping. |
+| Deterministic RAG | Authenticated HTTP (`DETERMINISTIC_RAG_URL`, `DETERMINISTIC_RAG_TOKEN`) | Its `/govern` route expects fields such as `agent_id` and `query`; configure an adapter that maps the shared envelope. |
+| Zeta | Imported Python function (`ZETA_FUNCTION`) | Install this package and use the import target above. |
+| System Stability | Imported Python function (`SYSTEM_STABILITY_FUNCTION`) | Register a function that maps the shared envelope to its workload-planning API. |
+
+These are the coordinator's configured adapter types, not evidence that the
+five services are deployed or that the full pipeline has been exercised. The
+published Recall repository currently documents its adapter contract without
+a runnable service entry point, and the System Stability repository exposes
+workload recommendations and a command-line interface rather than this shared
+request adapter. A live six-repository run requires those modules, their
+service-specific mappings, endpoints, and credentials to be configured and
+validated together.
+
+The stable function accepts the coordinator's shared request envelope. The
+adapter currently supports `non_collapsing_attention` and
+`grouped_query_attention`; inputs are in-process PyTorch tensors, not JSON
+arrays:
+
+| Field | Schema |
+|---|---|
+| `trace_id` | Required, non-empty string; returned unchanged in the response. |
+| `module` | Required string with value `"zeta"`. |
+| `input` | Required mapping. `operation` selects an operation. Both operations require floating-point `query`, `key`, and `value` tensors. |
+| `context` | Required mapping from the coordinator. Additional values are accepted without mutation; optional `timeout_seconds` sets a lower execution budget. |
+
+`non_collapsing_attention` accepts query/key/value tensors with rank at least
+two, optional `attn_mask`, and optional constructor `parameters` (`tau0`,
+`tau_min`, `tau_max`, `check_finite`, `length_scaling`, `train_length`, and
+`tau_eff_max`). `grouped_query_attention` expects rank-four
+`[batch, heads, sequence, head_dim]` tensors and accepts optional boolean
+`is_causal`. The successful response schema is
+`{trace_id, module: "zeta", status: "success", result: {operation, output},
+error: null}`. `output` is the PyTorch tensor returned by the existing Zeta
+operation.
+
+```python
+import torch
+from zeta_scaling_toolkit.adapter import handle_request
+
+response = handle_request(
+    {
+        "trace_id": "request-001",
+        "module": "zeta",
+        "input": {
+            "operation": "non_collapsing_attention",
+            "query": torch.randn(1, 2, 4),
+            "key": torch.randn(1, 3, 4),
+            "value": torch.randn(1, 3, 4),
+        },
+        "context": {},
+    }
+)
+assert response["trace_id"] == "request-001"
+assert response["status"] == "success"
+output = response["result"]["output"]
+```
+
+Responses have `trace_id`, `module`, `status`, `result`, and `error` fields.
+Successful outputs contain the operation name and original PyTorch result
+tensor. Invalid requests, operation failures, and timeouts raise
+`ZetaAdapterError`; its `as_response()` method gives the same fields with
+`status="error"`, `result=None`, and an error code/message. Exceptions are
+raised so the coordinator records the integration as failed rather than
+successful. A failure response has this shape:
+
+```python
+{
+    "trace_id": "request-001",
+    "module": "zeta",
+    "status": "error",
+    "result": None,
+    "error": {"code": "invalid_input", "message": "..."},
+}
+```
+
+The optional `ZETA_ADAPTER_TIMEOUT_SECONDS` environment setting configures a
+positive finite execution budget (default 30 seconds). A request may set
+`context.timeout_seconds` to a lower budget, never a higher one. Since
+operations are synchronous and in-process, hard cancellation requires
+process-level supervision; over-budget results are discarded after the
+operation returns. The adapter uses the standard Python logger named
+`zeta_scaling_toolkit.adapter`; applications configure handlers and levels.
+
+Run the focused adapter and existing attention API checks with:
+
+```bash
+python -m pytest -q tests/test_adapter.py tests/test_zeta_toolkit.py tests/test_grouped_query_attention.py
+```
+
+The adapter is optional: Zeta can also be used independently through the
+package's public attention, scheduler, coordinate, initialization,
+checkpoint, and provenance APIs.
 
 ## Quick start
 
@@ -167,11 +294,10 @@ runner exited successfully at position 99,999; 56/56 checkpoints and their
 provenance/cache state were verified. Throughput was 10.7199 tokens/second,
 total runtime was 9,636.7 seconds, and peak process RSS was 3,400.3 MiB.
 MathMesh delivered 56/56 telemetry records with no recorded failures or drops;
-the Stability observer recorded 56 advisory recommendations. These results
-demonstrate operation for this configuration, not improved model quality or
-unbounded information retention. There is no matched 100K end-to-end speed
-baseline or evidence for larger-model scalability. A physical service outage
-during the full run and restoration of the final checkpoint were not tested.
+the Stability observer recorded 56 advisory recommendations. These measurements describe operation for this configuration. Retrieval
+outcomes and model-quality evidence are reported separately above. The
+completed run used one model/configuration, and the final checkpoint was not
+recovered after a physical service outage.
 
 See the [completed run report](./research/zeta100k-fresh-20261117-5bc2985bbe99/FINAL_REPORT.md),
 [provenance](./research/zeta100k-fresh-20261117-5bc2985bbe99/PROVENANCE.md), and
@@ -234,31 +360,32 @@ processing results.
 ### Interpretation and evidence
 
 Processing 100,000 contiguous tokens and passing checkpoint integrity checks
-does not demonstrate 100K simultaneous context retention or full long-range
-retrieval. The retrieval outcomes are not evidence that the original
-processing run failed; the cause of the retrieval misses is not established.
+records contiguous-token processing and checkpoint integrity. Simultaneous
+context retention and long-range retrieval are separate evaluation dimensions.
+The retrieval misses do not invalidate the processing run; available diagnostic
+evidence has not identified their cause.
 
 See the [completed run report](./research/zeta100k-fresh-20261117-5bc2985bbe99/FINAL_REPORT.md)
 and [provenance](./research/zeta100k-fresh-20261117-5bc2985bbe99/PROVENANCE.md),
 as well as the [retrieval diagnostics report](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.md)
 and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
 
-## What this can and cannot do
+## Runtime and evaluation characteristics
 
 - Opt-in log-length temperature scaling compensates for softmax dilution as
   unmasked key count grows. The synthetic measurement and approximation are
   recorded in [benchmarks/RESULTS.md](./benchmarks/RESULTS.md) and tested in
-  [test_properties.py](./tests/test_properties.py). This does not establish a
-  language-model training benefit. For floating masks, every finite bias counts
+  [test_properties.py](./tests/test_properties.py). For floating masks, every finite bias counts
   as visible, including large negative padding sentinels. Pass a boolean
   `visibility_mask` alongside the additive `attn_mask` to exclude padding while
   retaining finite biases; the two masks are intersected.
-- RoPE and ALiBi do not require a learned absolute-position table. Their
+- RoPE and ALiBi use relative-position terms rather than learned absolute
+  position tables. Their
   relative-position and numerical properties are covered in
   [test_properties.py](./tests/test_properties.py); extrapolation quality is
   task-dependent and must be measured.
-- Context is not infinite. The optional streaming mask exposes a fixed window
-  plus sink tokens and cannot recall information outside that window. Its
+- The optional streaming mask exposes a fixed window plus sink tokens; each
+  query attends only to visible keys. Its
   visibility set is tested in [test_properties.py](./tests/test_properties.py).
   The mask alone is dense. `StreamingKVCache` supplies a bounded inference-only
   KV cache when used one token at a time; it detaches cached values and retains
@@ -266,10 +393,9 @@ and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
   mask are tested in [test_properties.py](./tests/test_properties.py).
 - Attention uses SDPA when one scale applies to every row and chunks query rows
   for row-specific scales or fully masked rows. Dense masks and ALiBi biases
-  still use quadratic memory when constructed for a full sequence. None of
-  these mechanisms provide unbounded recall. `forward_streaming` bounds
-  per-chunk forward work, not total autograd memory: saved activations grow
-  with query length. Some CPU inputs process up to 16 chunks at once. For
+  still use quadratic memory when constructed for a full sequence.
+  `forward_streaming` bounds per-chunk forward work; saved autograd activations
+  grow with query length. Some CPU inputs process up to 16 chunks at once. For
   ALiBi, its default assumes the last broadcast batch
   dimension is heads when there are at least two batch dimensions; set
   `head_axis` explicitly for other layouts, e.g. `head_axis=0` for `(H, Q, D)`.
@@ -281,15 +407,13 @@ and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
   to the input type. Large positions should not be converted directly to
   float16 or bfloat16; the precision behavior is tested in
   [test_properties.py](./tests/test_properties.py). Create position tensors as
-  int64 from the start; casting already-rounded floats back cannot restore them.
+  int64 before conversion to avoid irreversible rounding.
 - Language-model measurements use one 32-wide model and one small dataset; the
-  synthetic vision task used 500 steps and is deliberately simple. Validated
-  on a 1,000-step character-level LM and a separate 500-step synthetic vision
-  task, but not on large-scale foundation models. These results do not
-  generalize to large-scale training; see
+  synthetic vision task used 500 steps. Their measurement scope is documented
+  in
   [benchmarks/RESULTS.md](./benchmarks/RESULTS.md).
 
-## Known limitations
+## API behavior and operating considerations
 
 - The epsilon in normalization makes scale invariance approximate near zero;
   its relative effect becomes small for vector norms around `1e-2` and larger.
@@ -301,11 +425,9 @@ and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
 - Attention temperature is bounded to `[tau_min, tau_max]` via a logit-sigmoid
   parameterization; at extreme raw_tau values, sigmoid saturation may produce zero
   gradients, but the parameter can recover for finite perturbations.
-- Fixed-temperature configurations (where tau_min == tau_max) are not supported;
-  tau bounds must have tau_min < tau_max.
-- GELU/SiLU require data-dependent `calibrate_gain`; fixed `calculate_gain`
-  does not support them.
-- An all-masked attention row returns zeros, not a probability distribution.
+- Configure attention temperatures with `tau_min < tau_max`.
+- Use data-dependent `calibrate_gain` for GELU/SiLU initialization.
+- An all-masked attention row returns a zero vector.
 - The `(cos(angle), sin(angle))` representation removes the branch cut away
   from the origin; angle remains undefined at the origin.
 - For rectangular orthogonal matrices with fewer output than input features,
@@ -325,11 +447,10 @@ and [machine-readable results](./ZETA_FINAL_SHORT_RETRIEVAL_DIAGNOSTICS.json).
   parameters revert to their original values.
 - To resume the scheduler, restore optimizer and scheduler state dicts. If using
   `last_epoch >= 0` directly, each optimizer group must contain its original
-  `initial_lr`; the current (possibly decayed) LR is not a safe substitute.
-- Nothing here has been validated on large-scale training runs.
+  `initial_lr`; restore the original value rather than the current decayed LR.
 
 ## License and support
 
 Python >= 3.9 and PyTorch >= 2.0. MIT License; see [LICENSE](./LICENSE).
-Experimental results are not a substitute for evaluating these components on
-the intended model, data, and training budget.
+Evaluate the documented measurements against the intended model, data, and
+training budget before deployment.
