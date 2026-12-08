@@ -109,37 +109,39 @@ the coordinator:
 python -m pip install zeta-scaling-toolkit
 ```
 
-Configure the coordinator's `ZETA_FUNCTION` setting to the exact import target:
+The central framework's `ImportedFunctionAdapter` calls its function with
+`trace_id`, `request`, and `context`. Configure `ZETA_FUNCTION` to the adapter
+that translates this coordinator payload into Zeta's shared module envelope:
 
 ```text
-zeta_scaling_toolkit.adapter:handle_request
+zeta_scaling_toolkit.adapter:handle_framework_request
 ```
 
 The coordinator's current default order is MathMesh, Recall,
-Deterministic RAG, Zeta, then System Stability. It sends the original request
-and outputs from earlier steps in the shared envelope. Zeta reads the request
-without mutating the request or context; `context.timeout_seconds` may set a
-lower execution budget.
+Deterministic RAG, Zeta, then System Stability. Its runtime passes the
+original request and outputs from earlier steps as context;
+`handle_framework_request` maps that callable payload to Zeta's module
+envelope. Zeta reads the request without mutating the request or context;
+`context.timeout_seconds` may set a lower execution budget.
+
+`handle_request` is also available for callers that already supply the
+`trace_id`, `module`, `input`, and `context` module envelope directly.
 
 | Module | Coordinator connection | Deployment requirement |
 |---|---|---|
-| MathMesh | Authenticated HTTP (`MATHMESH_URL`, `MATHMESH_TOKEN`) | The deployed endpoint must translate the coordinator envelope into the service-specific admission request and satisfy its authentication requirements. |
-| Recall | Authenticated HTTP (`RECALL_URL`, `RECALL_TOKEN`) | Configure a deployed retrieval endpoint and its request/response mapping. |
-| Deterministic RAG | Authenticated HTTP (`DETERMINISTIC_RAG_URL`, `DETERMINISTIC_RAG_TOKEN`) | Its `/govern` route expects fields such as `agent_id` and `query`; configure an adapter that maps the shared envelope. |
+| MathMesh | Authenticated HTTP (`MATHMESH_URL`, `MATHMESH_TOKEN`) | Deploy the compatibility route and set the URL to `/api/compat`; it requires an administrator bearer token and invokes the native model-spending path. |
+| Recall | Authenticated HTTP (`RECALL_URL`, `RECALL_TOKEN`) | No production persistent-memory API or service was present in the inspected repository; the full pipeline remains blocked pending one. |
+| Deterministic RAG | Authenticated HTTP (`DETERMINISTIC_RAG_URL`, `DETERMINISTIC_RAG_TOKEN`) | Deploy `/compat` with its operator bearer token; it evaluates caller-supplied answers and evidence through `/govern`, not model generation. |
 | Zeta | Imported Python function (`ZETA_FUNCTION`) | Install this package and use the import target above. |
-| System Stability | Imported Python function (`SYSTEM_STABILITY_FUNCTION`) | Register a function that maps the shared envelope to its workload-planning API. |
+| System Stability | Imported Python function (`SYSTEM_STABILITY_FUNCTION`) | Add the System Stability source checkout to the coordinator's Python path and use `stability_framework:handle_framework_request`; recommendations are advisory. |
 
 These are the coordinator's configured adapter types, not evidence that the
-five services are deployed or that the full pipeline has been exercised. The
-published Recall repository currently documents its adapter contract without
-a runnable service entry point, and the System Stability repository exposes
-workload recommendations and a command-line interface rather than this shared
-request adapter. A live six-repository run requires those modules, their
-service-specific mappings, endpoints, and credentials to be configured and
-validated together.
+full pipeline has been exercised. The HTTP compatibility routes must be
+deployed, Python component source trees must be importable, and endpoints and
+credentials must be configured and validated before claiming a live
+six-repository run.
 
-The stable function accepts the coordinator's shared request envelope. The
-adapter currently supports `non_collapsing_attention` and
+The Zeta adapter currently supports `non_collapsing_attention` and
 `grouped_query_attention`; inputs are in-process PyTorch tensors, not JSON
 arrays:
 

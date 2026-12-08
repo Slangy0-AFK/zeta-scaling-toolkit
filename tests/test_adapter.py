@@ -6,7 +6,12 @@ import time
 import pytest
 import torch
 
-from zeta_scaling_toolkit import ZetaAdapter, ZetaAdapterError, handle_request
+from zeta_scaling_toolkit import (
+    ZetaAdapter,
+    ZetaAdapterError,
+    handle_framework_request,
+    handle_request,
+)
 
 
 def request(operation="non_collapsing_attention"):
@@ -37,6 +42,25 @@ def test_framework_import_path_and_non_collapsing_attention_response():
     assert response["result"]["operation"] == "non_collapsing_attention"
     assert response["result"]["output"].shape == (1, 2, 4)
     assert handle_request(request())["status"] == "success"
+
+
+def test_imported_function_entry_point_maps_actual_coordinator_payload():
+    module_request = request()["input"]
+    context = {"recall": {"items": ["fact-1"]}}
+    coordinator_payload = {
+        "trace_id": "trace-coordinator",
+        "request": module_request,
+        "context": context,
+    }
+
+    response = handle_framework_request(coordinator_payload)
+
+    assert response["trace_id"] == "trace-coordinator"
+    assert response["module"] == "zeta"
+    assert response["status"] == "success"
+    assert response["result"]["output"].shape == (1, 2, 4)
+    assert coordinator_payload["context"] is context
+    assert context == {"recall": {"items": ["fact-1"]}}
 
 
 def test_grouped_query_attention_runs_with_framework_envelope():
@@ -93,6 +117,15 @@ def test_module_and_context_types_are_validated():
     with pytest.raises(ZetaAdapterError) as unrepresentable_timeout:
         ZetaAdapter().execute(payload)
     assert unrepresentable_timeout.value.code == "invalid_request"
+
+
+def test_imported_function_entry_point_rejects_malformed_coordinator_payload():
+    with pytest.raises(ZetaAdapterError) as invalid_request:
+        handle_framework_request({"trace_id": "trace-bad", "context": {}})
+
+    assert invalid_request.value.trace_id == "trace-bad"
+    assert invalid_request.value.code == "invalid_request"
+    assert invalid_request.value.as_response()["status"] == "error"
 
 
 def test_context_timeout_is_bounded_and_expired_operation_fails(monkeypatch):

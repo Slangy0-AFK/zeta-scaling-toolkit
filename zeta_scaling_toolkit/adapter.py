@@ -263,10 +263,39 @@ class ZetaAdapter:
 
 
 def handle_request(request: Mapping[str, Any]) -> dict[str, Any]:
-    """Stable import entry point for ``ImportedFunctionAdapter``."""
+    """Handle the shared trace_id/module/input/context request envelope."""
     trace_id = ZetaAdapter._extract_trace_id(request)
     try:
         adapter = ZetaAdapter.from_environment()
     except ValueError as exc:
         ZetaAdapter._raise_error(trace_id, "configuration_error", str(exc))
     return adapter.execute(request)
+
+
+def handle_framework_request(request: Mapping[str, Any]) -> dict[str, Any]:
+    """Adapt the coordinator's trace_id/request/context callable payload."""
+    trace_id = ZetaAdapter._extract_trace_id(request)
+    if not isinstance(request, Mapping):
+        ZetaAdapter._raise_error(None, "invalid_request", "request must be a mapping")
+    missing = {"trace_id", "request", "context"}.difference(request)
+    if missing:
+        ZetaAdapter._raise_error(
+            trace_id,
+            "invalid_request",
+            f"coordinator request is missing required fields: {', '.join(sorted(missing))}",
+        )
+    module_input = request["request"]
+    if not isinstance(module_input, Mapping):
+        ZetaAdapter._raise_error(
+            trace_id,
+            "invalid_request",
+            "coordinator request.request must be a mapping",
+        )
+    return handle_request(
+        {
+            "trace_id": trace_id,
+            "module": "zeta",
+            "input": module_input,
+            "context": request["context"],
+        }
+    )

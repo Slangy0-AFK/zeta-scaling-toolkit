@@ -8,10 +8,12 @@ unchanged.
 
 ## Changes
 
-- Add `zeta_scaling_toolkit.adapter:handle_request` for the coordinator's
-  `trace_id`, `module`, `input`, and `context` request contract.
-- Export `ZetaAdapter`, `ZetaAdapterError`, and `handle_request` from the
-  package root.
+- Add `zeta_scaling_toolkit.adapter:handle_request` for the shared
+  `trace_id`, `module`, `input`, and `context` envelope.
+- Add `zeta_scaling_toolkit.adapter:handle_framework_request` for the central
+  framework's imported-function payload (`trace_id`, `request`, `context`).
+- Export `ZetaAdapter`, `ZetaAdapterError`, `handle_request`, and
+  `handle_framework_request` from the package root.
 - Support `non_collapsing_attention` and `grouped_query_attention` requests,
   returning the original PyTorch output tensor in a consistent response.
 - Validate the request envelope and operation inputs, preserve trace IDs, and

@@ -1,6 +1,6 @@
 """PyTorch scaling utilities and framework integration."""
 
-from .adapter import ZetaAdapter, ZetaAdapterError, handle_request
+from .adapter import ZetaAdapter, ZetaAdapterError, handle_framework_request, handle_request
 from .checkpoint import TrialCheckpoint, load_checkpoint, save_checkpoint_atomic
 from .core import (
     AsymptoticLRScheduler,
@@ -18,6 +18,7 @@ __version__ = "0.5.2"
 __all__ = [
     "ZetaAdapter",
     "ZetaAdapterError",
+    "handle_framework_request",
     "handle_request",
     "NonCollapsingAttention",
     "GroupedQueryAttention",

@@ -5,9 +5,11 @@
 - Add a stable in-process adapter for the AI Reliability & Operations
   Framework, including trace-preserving request validation, structured
   successes and errors, and execution-budget reporting.
-- Export `ZetaAdapter`, `ZetaAdapterError`, and `handle_request` from the
-  installed package. The framework import path is
-  `zeta_scaling_toolkit.adapter:handle_request`.
+- Export `ZetaAdapter`, `ZetaAdapterError`, `handle_request`, and
+  `handle_framework_request` from the installed package. The central
+  framework's `ImportedFunctionAdapter` path is
+  `zeta_scaling_toolkit.adapter:handle_framework_request`; direct shared
+  module-envelope callers can use `zeta_scaling_toolkit.adapter:handle_request`.
 - Modernize SPDX license metadata and the minimum build backend version.
 
 ## 0.5.1
